@@ -5,12 +5,12 @@ Writes two files:
 
 * dist/vibe_dba-<version>.zip: the plugin, with init.py at the top level,
   which is how `plugins.install()` extracts it into ~/.mariadb-shell/plugins/vibe_dba.
-* mariadb-shell-plugins-manifest.json: the repository manifest that
-  `plugins.repositories.add()` reads, pointing at the zip.
+* mariadb-shell-plugins-manifest.json at the repository root: the manifest
+  that `plugins.repositories.add()` reads, pointing at the zip.
 
 The version comes from VERSION in shell-plugin/vibe_dba/common.py, and must match
 the Claude Code plugin's .claude-plugin/plugin.json. Upload the zip
-to --base-url (by default a GitHub release named vibe-dba-v<version>) before
+to --base-url (by default a GitHub release named v<version>) before
 publishing the manifest, or testers get a manifest whose download fails.
 
     python3 scripts/build-plugin-package.py
@@ -27,7 +27,7 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 COLLECTOR = os.path.dirname(HERE)
 PLUGIN_DIR = os.path.join(COLLECTOR, "shell-plugin", "vibe_dba")
-DEFAULT_REPO = "robertsilen/mariadb-skills"
+DEFAULT_REPO = "robertsilen/mariadb-vibe-dba"
 
 
 def read_constant(name):
@@ -79,12 +79,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--base-url", help="URL the zip is downloaded from, "
                         "without the file name. Default: the GitHub release "
-                        f"vibe-dba-v<version> of {DEFAULT_REPO}")
+                        f"v<version> of {DEFAULT_REPO}")
     parser.add_argument("--manifest-url", help="URL the manifest is published "
                         "at, recorded in it. Default: its raw GitHub URL on "
-                        "the vibe-dba-shell-plugin branch")
+                        "the main branch")
     parser.add_argument("--manifest-out", default=os.path.join(
-        COLLECTOR, "mariadb-shell-plugins-manifest.json"))
+        os.path.dirname(COLLECTOR), "mariadb-shell-plugins-manifest.json"))
     parser.add_argument("--dist", default=os.path.join(COLLECTOR, "dist"))
     args = parser.parse_args()
 
@@ -98,11 +98,10 @@ def main():
         sys.exit(f"VERSION is {version} but .claude-plugin/plugin.json says "
                  f"{claude_version}: release both with the same version.")
     base_url = (args.base_url or
-                f"https://github.com/{DEFAULT_REPO}/releases/download/vibe-dba-v{version}")
+                f"https://github.com/{DEFAULT_REPO}/releases/download/v{version}")
     manifest_url = (args.manifest_url or
                     f"https://raw.githubusercontent.com/{DEFAULT_REPO}/"
-                    "vibe-dba-shell-plugin/vibe-dba/collector/"
-                    "mariadb-shell-plugins-manifest.json")
+                    "main/mariadb-shell-plugins-manifest.json")
 
     os.makedirs(args.dist, exist_ok=True)
     zip_name = f"vibe_dba-{version}.zip"

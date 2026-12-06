@@ -53,7 +53,8 @@ LOGO_URL_DARK = f"{LOGO_BASE}/mariadb_org_inv_rgb_h.png"
 LOGO_ALT = "MariaDB Foundation"
 
 REPORT_TITLE = "MariaDB Foundation AI DBA Server Inventory"
-INSTALL_COMMANDS = 'git clone https://github.com/MariaDB/skills.git\ncd skills && claude "dba"'
+INSTALL_COMMANDS = ('claude plugin marketplace add robertsilen/mariadb-vibe-dba\n'
+                    'claude plugin install vibe-dba@mariadb-vibe-dba')
 
 # Section anchors an annotation may target. Anything else is a typo, and rendering
 # would drop it without a word.

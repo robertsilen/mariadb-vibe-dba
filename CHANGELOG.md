@@ -9,7 +9,9 @@
 - The shell plugin installs from a plugin repository (`plugins.repositories.add`,
   `plugins.install('vibeDba')`), and `vibeDba.version()` reports its version.
   `scripts/build-plugin-package.py` builds the zip and the repository manifest.
-- This directory is a Claude Code plugin, `vibe-dba@mariadb-skills`. It uses the
+- Vibe DBA has its own repository, `robertsilen/mariadb-vibe-dba`, with its history
+  from MariaDB/skills.
+- The repository is a Claude Code plugin, `vibe-dba@mariadb-vibe-dba`. It uses the
   `mariadb` MCP server of MariaDB's ai-plugins rather than starting its own, and
   `/vibe-dba:setup` makes that server offer the collector. Nothing in ai-plugins
   changes.

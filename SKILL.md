@@ -98,7 +98,7 @@ On a database server this skill is not installed on, install the plugin from its
 repository instead:
 
 ```sh
-mariadb-shell --py -e "plugins.repositories.add('https://raw.githubusercontent.com/robertsilen/mariadb-skills/vibe-dba-shell-plugin/vibe-dba/collector/mariadb-shell-plugins-manifest.json')"
+mariadb-shell --py -e "plugins.repositories.add('https://raw.githubusercontent.com/robertsilen/mariadb-vibe-dba/main/mariadb-shell-plugins-manifest.json')"
 mariadb-shell --py -e "plugins.install('vibeDba')"
 ```
 
@@ -279,7 +279,8 @@ Leave the user with a command they can run.
 ## Defer to the other skills
 
 Cite them; do not restate them. When the audit surfaces something they cover, name
-the skill and move on. MariaDB's ai-plugins `dev` plugin ships all of these except
+the skill and move on. They are in [MariaDB/skills](https://github.com/MariaDB/skills),
+and MariaDB's ai-plugins `dev` plugin ships all of them except
 `mariadb-replication-and-ha`; with it installed they are `dev:<name>`.
 
 | Finding | Skill |

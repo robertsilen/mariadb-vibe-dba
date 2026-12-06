@@ -5,10 +5,12 @@
 **Audit a running MariaDB server.** Collect data from it, turn that into a report you
 can read, and have an AI agent add analysis on top.
 
-The other eight skills in this repository are *briefings* — short documents that
-correct what AI agents get wrong about MariaDB. They are knowledge, and they never
-touch a database. Vibe DBA is the first of a different kind: it points at a real
-server and reports on what it finds.
+The MariaDB skills in [MariaDB/skills](https://github.com/MariaDB/skills) and
+[MariaDB's ai-plugins](https://github.com/mariadb/ai-plugins) are *briefings* — short
+documents that correct what AI agents get wrong about MariaDB. They are knowledge, and
+they never touch a database. Vibe DBA is a different kind: it points at a real server
+and reports on what it finds. It started in MariaDB/skills and moved here, with its
+history, in December 2026.
 
 ```
 1. COLLECT  ──►  2. REPORT  ──►  3. ANALYSE
@@ -69,13 +71,13 @@ note, never a silent gap.
 
 ## Using it with an AI agent
 
-The skill is `SKILL.md` in this directory. It runs the whole process: asks what you
+The skill is `SKILL.md` at the root of this repository. It runs the whole process: asks what you
 need, chooses a collection window, runs the collectors, generates the report, writes
 its analysis, and hands you the file.
 
 ### In Claude Code, with MariaDB's ai-plugins
 
-This directory is also a Claude Code plugin. It works alongside the `dev` (or `sql`)
+This repository is also a Claude Code plugin. It works alongside the `dev` (or `sql`)
 plugin of [MariaDB's ai-plugins](https://github.com/mariadb/ai-plugins): that
 plugin's `mariadb` MCP server offers the collector as two tools, and nothing in
 ai-plugins has to change for it.
@@ -83,8 +85,8 @@ ai-plugins has to change for it.
 ```text
 /plugin marketplace add mariadb/ai-plugins
 /plugin install dev@mariadb
-/plugin marketplace add robertsilen/mariadb-skills#vibe-dba-shell-plugin
-/plugin install vibe-dba@mariadb-skills
+/plugin marketplace add robertsilen/mariadb-vibe-dba
+/plugin install vibe-dba@mariadb-vibe-dba
 /vibe-dba:setup ~/vibe-dba
 ```
 
@@ -103,11 +105,13 @@ The briefings the analysis defers to, such as `mariadb-query-optimization` and
 
 ### Other agents, or without the plugin
 
-**The skill needs the collector alongside it**, so install the whole directory rather
-than the single file. A symlink is easiest and means edits take effect immediately:
+**The skill needs the collector alongside it**, so install the whole repository rather
+than the single file. A symlink to a clone is easiest and means edits take effect
+immediately:
 
 ```sh
-ln -s "$(pwd)/vibe-dba" ~/.claude/skills/vibe-dba     # from the repository root
+git clone https://github.com/robertsilen/mariadb-vibe-dba.git
+ln -s "$(pwd)/mariadb-vibe-dba" ~/.claude/skills/vibe-dba
 ```
 
 Other agents read different locations — OpenAI Codex uses `~/.agents/skills/`. To give
@@ -115,7 +119,7 @@ an agent the MCP tools without the Claude Code plugin, run the same setup from t
 checkout, for whatever MCP server runs `mariadb-shell -- mcp start-server` for you:
 
 ```sh
-python3 vibe-dba/collector/scripts/vibe-dba-setup.py ~/vibe-dba
+python3 mariadb-vibe-dba/collector/scripts/vibe-dba-setup.py ~/vibe-dba
 ```
 
 Then ask for what you want:
@@ -143,7 +147,7 @@ Install the plugin into the shell once (it needs MariaDB Shell 26.12.0 or later)
 collect through the shell's connection:
 
 ```sh
-mariadb-shell --py -e "plugins.repositories.add('https://raw.githubusercontent.com/robertsilen/mariadb-skills/vibe-dba-shell-plugin/vibe-dba/collector/mariadb-shell-plugins-manifest.json')"
+mariadb-shell --py -e "plugins.repositories.add('https://raw.githubusercontent.com/robertsilen/mariadb-vibe-dba/main/mariadb-shell-plugins-manifest.json')"
 mariadb-shell --py -e "plugins.install('vibeDba')"
 
 mariadb-shell collector@localhost -- vibeDba collect-environment /tmp/collect
@@ -173,7 +177,7 @@ is installed.
 ```sh
 ssh server
 curl -fsSL https://github.com/mariadb-corporation/mariadb-shell/raw/main/install.sh | bash
-mariadb-shell --py -e "plugins.repositories.add('https://raw.githubusercontent.com/robertsilen/mariadb-skills/vibe-dba-shell-plugin/vibe-dba/collector/mariadb-shell-plugins-manifest.json')"
+mariadb-shell --py -e "plugins.repositories.add('https://raw.githubusercontent.com/robertsilen/mariadb-vibe-dba/main/mariadb-shell-plugins-manifest.json')"
 mariadb-shell --py -e "plugins.install('vibeDba')"
 ```
 
@@ -300,7 +304,7 @@ version and is where the remaining work is.
   (`vmstat`, `mpstat`, `iostat`, `/proc/diskstats`) are Linux-only. MariaDB collection
   is unaffected.
 - **Distribution** — the collector installs through the shell's `plugins` repository
-  mechanism or the Claude Code plugin, but both are prototypes on this branch. The
+  mechanism or the Claude Code plugin, but both are prototypes in this repository. The
   next step is shipping it where MariaDB users already get their tools, such as a
   plugin in MariaDB's ai-plugins.
 - **Remote MCP** — a multi-tenant MCP server serves no extension groups, so the tools
@@ -317,9 +321,9 @@ a MariaDB Shell plugin. lefred also shaped the approach:
 in particular that a database audit must be built on measurement over time rather than
 on a single snapshot.
 
-Install:
+Install in Claude Code:
 
 ```sh
-git clone https://github.com/MariaDB/skills.git
-cd skills && claude "dba"
+claude plugin marketplace add robertsilen/mariadb-vibe-dba
+claude plugin install vibe-dba@mariadb-vibe-dba
 ```

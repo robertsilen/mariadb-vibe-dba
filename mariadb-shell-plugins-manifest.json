@@ -4,7 +4,7 @@
   "repository": {
     "name": "Vibe DBA",
     "description": "Vibe DBA health-check collector for MariaDB Server, a MariaDB Foundation prototype.",
-    "url": "https://raw.githubusercontent.com/robertsilen/mariadb-skills/vibe-dba-shell-plugin/vibe-dba/collector/mariadb-shell-plugins-manifest.json"
+    "url": "https://raw.githubusercontent.com/robertsilen/mariadb-vibe-dba/main/mariadb-shell-plugins-manifest.json"
   },
   "plugins": [
     {
@@ -19,7 +19,7 @@
           "developmentStage": "preview",
           "shellVersionMin": "26.12.0",
           "urls": {
-            "community": "https://github.com/robertsilen/mariadb-skills/releases/download/vibe-dba-v1.1.0/vibe_dba-1.1.0.zip"
+            "community": "https://github.com/robertsilen/mariadb-vibe-dba/releases/download/v1.1.0/vibe_dba-1.1.0.zip"
           }
         }
       ]

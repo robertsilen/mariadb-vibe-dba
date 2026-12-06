@@ -12,7 +12,7 @@ says which version it needs. Install the shell, then the plugin from its reposit
 
 ```sh
 curl -fsSL https://github.com/mariadb-corporation/mariadb-shell/raw/main/install.sh | bash
-mariadb-shell --py -e "plugins.repositories.add('https://raw.githubusercontent.com/robertsilen/mariadb-skills/vibe-dba-shell-plugin/vibe-dba/collector/mariadb-shell-plugins-manifest.json')"
+mariadb-shell --py -e "plugins.repositories.add('https://raw.githubusercontent.com/robertsilen/mariadb-vibe-dba/main/mariadb-shell-plugins-manifest.json')"
 mariadb-shell --py -e "plugins.install('vibeDba')"
 ```
 
@@ -93,17 +93,19 @@ through a server for a single user.
 ## Publishing a version
 
 `scripts/build-plugin-package.py` reads `VERSION` from `shell-plugin/vibe_dba/common.py`
-and writes the plugin zip to `dist/` and the repository manifest beside this file:
+and writes the plugin zip to `dist/` and the repository manifest to the root of the
+repository:
 
 ```sh
 python3 scripts/build-plugin-package.py
-gh release create vibe-dba-v1.1.0 dist/vibe_dba-1.1.0.zip --repo robertsilen/mariadb-skills \
-  --prerelease --target vibe-dba-shell-plugin --title "Vibe DBA collector 1.1.0"
+gh release create v1.1.0 dist/vibe_dba-1.1.0.zip --repo robertsilen/mariadb-vibe-dba \
+  --prerelease --target main --title "Vibe DBA 1.1.0"
 ```
 
 Upload the zip before pushing the manifest that points at it. Bump `VERSION` for every
-release, so `plugins.update()` sees it. `--base-url` and `--manifest-url` move both to
-another host, for example when the prototype gets a repository of its own.
+release, so `plugins.update()` sees it, together with the version in
+`.claude-plugin/plugin.json`. `--base-url` and `--manifest-url` move both to another
+host, for example when the repository moves.
 
 OS data is read from the host the shell runs on, so it only describes the database
 server when the two are the same machine. The plugin decides from the connection (a

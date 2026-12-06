@@ -1,0 +1,14 @@
+{
+  "name": "mariadb-vibe-dba",
+  "owner": { "name": "Robert Silén", "url": "https://github.com/robertsilen" },
+  "metadata": {
+    "description": "Vibe DBA, a MariaDB Foundation prototype: health-check a running MariaDB server with a collector, a mechanical report and an agent's analysis."
+  },
+  "plugins": [
+    {
+      "name": "vibe-dba",
+      "source": "./",
+      "description": "Health-check a running MariaDB server with a collector, a mechanical report and Claude's analysis. Works with the dev or sql plugin of MariaDB's ai-plugins."
+    }
+  ]
+}

@@ -8,3 +8,6 @@ plan.md
 *.tgz
 *-report.html
 metrics-report.html
+
+# macOS
+.DS_Store
