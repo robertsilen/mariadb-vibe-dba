@@ -118,7 +118,12 @@ plugin and shell versions and whether OS data was collected.
 `collectEnvironment` runs once: hardware identity, OS files and commands, cron,
 configuration files and the error log tail, version, variables, status, engines and
 plugins, replication status, every object definition (`SHOW CREATE`), sizes, the
-analysis queries, vector index definitions, duplicate indexes and grants.
+analysis queries, vector index definitions, duplicate indexes and grants. It also records
+the account it ran as and that account's grants, reads triggers from the data directory
+(which SQL shows only to an account with `TRIGGER`), and summarises the slow query log by
+statement shape, from `mysql.slow_log` or, on the server, from the file. Only that
+summary leaves the server, with literals replaced by `?`; the log itself does not
+(`vibe_dba/slowlog.py`).
 
 `collectMetrics` samples over the window: `SHOW GLOBAL STATUS` and
 `information_schema.INNODB_METRICS` every second, `SHOW ENGINE INNODB STATUS` and

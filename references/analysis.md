@@ -114,12 +114,13 @@ that nothing in the report joins together — look across them.
 
 | Pattern | How to spot it |
 |---|---|
-| **A periodic spike caused by a scheduled job** | A metric spiking at regular intervals, matched against `crontabs` in the collection. A batch job every 30 minutes explains a great deal, and users often do not connect the two |
-| **Slow queries caused by a missing index** | High `Select_scan` or `Handler_read_rnd_next` alongside an entry in *Tables with no secondary index* naming a large table |
+| **A periodic spike caused by a scheduled job** | A metric spiking at regular intervals, matched against *Scheduled jobs (cron)* in section 2 and *Scheduled events* in section 8. The cron table names statements whose runs fell just after a job's times, and the digest tables mark them; that match is the evidence. A batch job every 30 minutes explains a great deal, and users often do not connect the two |
+| **Slow queries caused by a missing index** | High `Select_scan` or `Handler_read_rnd_next` alongside an entry in *Tables with no secondary index* naming a large table, and a statement in the digests or the slow log examining hundreds of thousands of rows per call to return a few |
+| **A long-running or forgotten transaction** | The *InnoDB History List Length* chart climbing steadily and then dropping at once, with *Oldest Open InnoDB Transaction* rising over the same minutes. Lock wait timeouts on rows that transaction holds often come with it |
 | **Temp tables spilling to disk** | `Created_tmp_disk_tables` as a share of `Created_tmp_tables`, cross-checked against `tmp_table_size` and `max_heap_table_size` in Appendix A, and against the statement digests if Performance Schema is on |
 | **Connection storms** | `Threads_connected` climbing in the charts while `Threads_running` stays high, plus `Aborted_connects` in section 4. If `skip_name_resolve` is OFF, slow reverse DNS is a candidate cause |
-| **A cache too small for the data** | Dataset size from section 6 against buffer pool size from section 3, plus the read hit ratio and buffer pool reads in the charts |
-| **Checkpoint pressure** | Redo log size against the write rate visible in the InnoDB IO chart |
+| **A cache too small for the data** | *InnoDB data on disk* against the buffer pool size, both in section 3, plus the read hit ratio and buffer pool reads in the charts. Use the on-disk size, not information_schema's: full-text and vector indexes are left out of the latter |
+| **Checkpoint pressure** | The *InnoDB Checkpoint Age* chart against its maximum, and the window's peak and busiest-minute redo in section 3. Past 7/8 of the maximum InnoDB flushes as fast as it can; check whether the peak coincides with a write-heavy job or a spike in the IO charts |
 | **Something restarted mid-window** | A counter series breaking into a gap — the report draws these as breaks rather than zeros |
 | **An event the error log explains** | `error_log_tail` timestamps against a spike in the charts |
 

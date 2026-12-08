@@ -227,8 +227,11 @@ GRANT SELECT, PROCESS, REPLICATION CLIENT, SLAVE MONITOR, SHOW VIEW, SHOW DATABA
 those sections reported as unavailable rather than failing the run.
 
 Verified on 11.8: with exactly these grants the report is complete — schema, security,
-features, InnoDB status and replication all present — except that triggers and events
-are not visible to the account, so they are missing from the schema definitions.
+features, InnoDB status and replication all present. Triggers need the `TRIGGER`
+privilege to be seen through SQL, so when the collector runs on the database server it
+lists them from the data directory instead; otherwise the report says they could not be
+checked rather than that there are none. Events are read from `mysql.event`, which
+`SELECT` covers.
 
 The plugin uses the shell's connection, so anything `mariadb-shell` accepts works:
 URIs, sockets, TLS options, `-p` to prompt, and the shell's credential store, which
@@ -259,9 +262,12 @@ report states this, and the full query set is in the collector source.
 
 **Snapshot** — version and variables, global and InnoDB status, engines and plugins,
 replication status, schema structure (`SHOW CREATE` for every object), configuration files,
-sizes by database and table, tables missing primary or secondary indexes,
-auto-increment headroom, MariaDB feature usage including vector index definitions,
-accounts and grants, and hardware identity (CPU, cores, RAM, disk — Linux and macOS).
+sizes by database and table, including the InnoDB tablespace files, tables missing
+primary or secondary indexes, auto-increment headroom, MariaDB feature usage including
+vector index definitions and scheduled events, accounts and grants, statement digests
+by total time and rows examined, a summary of the slow query log when it is readable
+(statements grouped by shape, literals removed), and hardware identity (CPU, cores,
+RAM, disk — Linux and macOS).
 
 **Sampled over the window** — global status and InnoDB metrics every second, InnoDB
 status and processlist every minute, plus `vmstat`, `mpstat`, `iostat` and

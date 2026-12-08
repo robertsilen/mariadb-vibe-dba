@@ -2,6 +2,51 @@
 
 ## Unreleased
 
+Gaps found by auditing a load-test server with problems planted on purpose.
+
+- Auto-increment headroom reads the column's `data_type`. A `SMALLINT UNSIGNED` counter
+  at 94.7 % showed as ~0 %, because `"int("` also matched `smallint(5)`. Columns past
+  half their range are called out, and the table is sorted by how full each is.
+- Accounts with no password are a security finding: CRITICAL when they can connect from
+  other hosts to a server that listens on the network, HIGH otherwise. Locked accounts,
+  such as `mariadb.sys`, are left out.
+- The collecting account's own `PROCESS` grant, which the README asks for, is no longer
+  a MEDIUM finding. Any other account whose only administrative privilege is `PROCESS`
+  is LOW. The report names the account it was collected as.
+- Triggers and events are no longer reported as "not in use" when the account cannot
+  see them. Events come from `mysql.event`, with their schedule and last run; triggers
+  from the data directory when the collector runs on the server. Otherwise the report
+  lists them under *Not visible to this collection*, with the reason.
+- Data size comes from the InnoDB tablespace files. `information_schema.tables` leaves
+  out full-text indexes' auxiliary tables and vector indexes, and shows next to nothing
+  for large off-page columns: on the test server it said 0.39 GB of 1.1 GB. Section 3
+  compares the buffer pool with the on-disk size, and *Largest tables* shows what each
+  table's full-text and vector indexes take.
+- Statement digests are ranked by total time, with rows examined against rows sent per
+  call and what went wrong (no index, temporary tables on disk, errors), plus the
+  statements examining the most rows. The collector's own sampling is labelled.
+- The slow query log is summarised when it is readable: from `mysql.slow_log`, or from
+  the file when the collector runs on the server. Only statement shapes with literals
+  removed leave the server.
+- New charts: InnoDB history list length, and the age of the oldest open transaction
+  from the per-minute InnoDB status. A long-running transaction shows in both.
+- The features table lists a multi-column full-text index once, not once per column.
+- Redundant indexes, those whose columns lead another index, are listed in section 6.
+  They were collected but never shown. The check now pairs indexes of the same type only,
+  so a B-tree index is not "covered" by a full-text one, and marks unique indexes.
+- Cron jobs are listed in section 2, without the distribution's own housekeeping. Next to
+  each job are the statements, from the slow log and the digests, whose first and last
+  run both fell just after the job's scheduled times. The digest tables mark them too.
+- New chart: InnoDB checkpoint age against its maximum. Section 3 gives the window's peak
+  and the redo written in the busiest minute, and warns when the peak passes 75 %. Past
+  7/8, InnoDB flushes as fast as it can.
+- Tables with text columns not in utf8mb4, such as a latin1 table, are listed under
+  *Legacy character sets*, read from the collected table definitions.
+- "No index used" is left out for statements that examine under 1,000 rows per call. For
+  statements with a derived table or CTE, the note says the flag may come from scanning
+  it: Performance Schema sets it for a vector search that examines 40 rows per call.
+- Event times are converted to the server's time zone, as the charts use. For older
+  collections the columns stay UTC, and the note names the server's time zone.
 - The busy/quiet verdict on the metrics window leaves out the collector's own sampling,
   about 2 statements a second. An idle server was reported as an active window, with
   "real work to measure". The note now gives the collector's rate, which still shows

@@ -3,8 +3,10 @@
 import collections
 import os
 import platform
+import re
 
-from vibe_dba.common import quote_identifier
+from vibe_dba import slowlog
+from vibe_dba.common import format_batch, quote_identifier
 
 
 def collectors(ctx):
@@ -18,7 +20,9 @@ def collectors(ctx):
         ("110-mariadb-schema-and-usage", True, collect_schema_and_usage),
         ("120-mariadb-analysis-queries", True, collect_analysis_queries),
         ("125-mariadb-vector-indexes", True, collect_vector_indexes),
+        ("127-mariadb-trigger-files", host, collect_trigger_files),
         ("130-mariadb-config-files", host, collect_config_files),
+        ("140-mariadb-slow-log", True, collect_slow_log),
         ("200-native-summary", host, collect_native_system_summary),
         ("210-native-mariadb-summary", True, collect_native_mariadb_summary),
         ("220-native-duplicate-indexes", True, collect_native_duplicate_indexes),
@@ -258,6 +262,11 @@ def collect_mariadb_snapshots(ctx):
         ("mariadb_engines", "SHOW ENGINES", "batch"),
         ("mariadb_replica_status", "SHOW SLAVE STATUS", "vertical"),
         ("mariadb_master_status", "SHOW MASTER STATUS", "vertical"),
+        # The account the collection ran as, and what it may see: the report
+        # needs both to tell "none exist" from "not visible to this account"
+        # (triggers need TRIGGER), and to recognise its own PROCESS grant.
+        ("mariadb_current_user", "SELECT CURRENT_USER()", "plain"),
+        ("mariadb_current_grants", "SHOW GRANTS", "plain"),
         ("mariadb_collect_end", "SELECT NOW()", "plain"),
     ):
         ctx.capture_query(name, sql, mode)
@@ -283,6 +292,16 @@ def schema_ddl(ctx):
     triggers, routines and events, for every schema the dump would include.
     """
     out = ["-- Schema definitions collected by the vibeDba MariaDB Shell plugin\n"]
+
+    # Without TRIGGER and EVENT privileges SHOW TRIGGERS and information_schema.events
+    # come back empty. Events are also in mysql.event, which SELECT covers; triggers
+    # only in the data directory, readable when the collector runs on the server.
+    file_triggers = {}
+    if ctx.host_info:
+        try:
+            file_triggers = datadir_triggers(ctx)
+        except OSError:
+            pass
 
     def show(sql, column=1):
         _, rows = ctx.query(sql)
@@ -320,6 +339,11 @@ def schema_ddl(ctx):
         for row in triggers:
             emit(f"trigger {schema}.{row[0]}",
                  f"SHOW CREATE TRIGGER {q}.{quote_identifier(row[0])}", 2)
+        if not triggers:
+            for name, table, create in file_triggers.get(schema, []):
+                out.append(f"-- trigger {name} on {table}, read from the data directory: "
+                           "SHOW TRIGGERS needs the TRIGGER privilege\n")
+                out.append(create.rstrip(";\n") + ";\n\n")
 
         _, routines = ctx.query(
             "SELECT routine_name, routine_type FROM information_schema.routines "
@@ -333,7 +357,170 @@ def schema_ddl(ctx):
             f"WHERE event_schema = '{_sql_string(schema)}' ORDER BY event_name")
         for (name,) in events:
             emit(f"event {schema}.{name}", f"SHOW CREATE EVENT {q}.{quote_identifier(name)}", 3)
+        if not events:
+            out.extend(_events_from_mysql_event(ctx, schema))
     return "".join(out)
+
+
+def _events_from_mysql_event(ctx, schema):
+    """CREATE EVENT statements rebuilt from mysql.event, for an account without
+    the EVENT privilege that SHOW CREATE EVENT and information_schema need."""
+    try:
+        _, rows = ctx.query(
+            "SELECT name, definer, status, interval_value, interval_field, execute_at, "
+            "starts, ends, on_completion, body FROM mysql.event "
+            f"WHERE db = '{_sql_string(schema)}' ORDER BY name")
+    except Exception:
+        return []
+    out = []
+    for name, definer, status, every, field, at, starts, ends, completion, body in rows:
+        name, definer, field = _text_value(name), _text_value(definer), _text_value(field)
+        user, _, host = definer.rpartition("@")
+        if every is not None:
+            value = _text_value(every)
+            schedule = f"EVERY {value if '_' not in field else repr(value)} {field}"
+            if starts is not None:
+                schedule += f" STARTS '{_text_value(starts)}'"
+            if ends is not None:
+                schedule += f" ENDS '{_text_value(ends)}'"
+        else:
+            schedule = f"AT '{_text_value(at)}'"
+        state = {"ENABLED": "ENABLE", "DISABLED": "DISABLE"}.get(
+            _text_value(status), "DISABLE ON SLAVE")
+        preserve = "PRESERVE" if _text_value(completion) == "PRESERVE" else "NOT PRESERVE"
+        out.append(f"-- event {name}, rebuilt from mysql.event (times in UTC): "
+                   "SHOW CREATE EVENT needs the EVENT privilege\n")
+        out.append(f"CREATE DEFINER={quote_identifier(user)}@{quote_identifier(host)} EVENT "
+                   f"{quote_identifier(name)} ON SCHEDULE {schedule} ON COMPLETION {preserve} "
+                   f"{state} DO {_text_value(body).rstrip(';')};\n\n")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Triggers from the data directory
+# ---------------------------------------------------------------------------
+
+
+def _decode_filename(name):
+    """Undo the server's file-name encoding of identifiers (@0020 for a space)."""
+    return re.sub(r"@([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), name)
+
+
+def _unescape(text):
+    codes = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "Z": "\x1a"}
+    return re.sub(r"\\(.)", lambda m: codes.get(m.group(1), m.group(1)), text, flags=re.S)
+
+
+_NAME_PART = r"(?:`(?:[^`]|``)+`|[^\s`(.]+)"
+_IDENT = rf"({_NAME_PART}(?:\.{_NAME_PART})?)"
+
+
+def _identifier(text):
+    """The last part of a possibly schema-qualified, possibly quoted name."""
+    last = re.findall(_NAME_PART, text)[-1]
+    if last.startswith("`"):
+        return last[1:-1].replace("``", "`")
+    return last
+
+
+def datadir_triggers(ctx):
+    """Triggers in the data directory, as {schema: [(name, table, CREATE TRIGGER)]}.
+
+    The server keeps each table's triggers in <datadir>/<schema>/<table>.TRG,
+    which holds their definitions. Raises OSError when the data directory
+    cannot be read, so a caller can tell "none" from "could not look"."""
+    datadir = ctx.scalar("SELECT @@datadir")
+    if not datadir:
+        raise OSError("the data directory is unknown")
+    found = {}
+    for entry in sorted(os.listdir(datadir)):
+        path = os.path.join(datadir, entry)
+        # Not schemas: lost+found on a dedicated filesystem is readable by root only.
+        if not os.path.isdir(path) or entry == "lost+found" or entry.startswith(("#", ".")):
+            continue
+        schema = _decode_filename(entry)
+        for name in sorted(os.listdir(path)):
+            if not name.endswith(".TRG"):
+                continue
+            with open(os.path.join(path, name), encoding="utf-8", errors="replace") as f:
+                content = f.read()
+            match = re.search(r"(?m)^triggers=(.*)$", content)
+            if not match:
+                continue
+            for quoted in re.findall(r"'((?:[^'\\]|\\.)*)'", match.group(1)):
+                create = _unescape(quoted)
+                head = re.search(r"\bTRIGGER\s+" + _IDENT + r".*?\bON\s+" + _IDENT,
+                                 create, flags=re.S | re.I)
+                if not head:
+                    continue
+                found.setdefault(schema, []).append(
+                    (_identifier(head.group(1)), _identifier(head.group(2)), create))
+    return found
+
+
+def collect_trigger_files(ctx):
+    """Every trigger, read from the data directory, in the analysis-query format.
+
+    An error line in place of the result says the directory could not be read,
+    which the report shows as "not visible" rather than "none"."""
+    header = "-----triggers read from the data directory (<schema>/<table>.TRG)=====\n"
+    try:
+        found = datadir_triggers(ctx)
+    except OSError as error:
+        ctx.write("mariadb_trigger_files", header + f"ERROR: {error}\n")
+        return
+    rows = [(schema, name, table) for schema in sorted(found)
+            for name, table, _ in found[schema]]
+    ctx.write("mariadb_trigger_files", header + format_batch(
+        ["trigger_schema", "trigger_name", "event_object_table"], rows))
+
+
+# ---------------------------------------------------------------------------
+# Slow query log
+# ---------------------------------------------------------------------------
+
+
+def collect_slow_log(ctx):
+    """Summarise the slow query log: statements grouped by their shape, with
+    literals removed, ranked by total time.
+
+    Read from mysql.slow_log when log_output includes TABLE, which works from
+    anywhere; from the file when the collector runs on the server. Only the
+    summary is kept: the log itself holds literal values from every query."""
+    output = ctx.scalar("SELECT @@log_output").upper()
+    path = ctx.scalar("SELECT @@slow_query_log_file")
+    meta = {"slow_query_log": ctx.scalar("SELECT @@slow_query_log"),
+            "log_output": output, "long_query_time": ctx.scalar("SELECT @@long_query_time")}
+    summary = None
+    if "TABLE" in output:
+        meta["source"] = "mysql.slow_log"
+        try:
+            _, rows = ctx.query(slowlog.TABLE_SQL)
+            summary = slowlog.summarize(slowlog.entries_from_rows(rows))
+        except Exception as error:
+            meta["error"] = str(error)
+    if summary is None and "FILE" in output and path:
+        if not os.path.isabs(path):
+            path = os.path.join(ctx.scalar("SELECT @@datadir"), path)
+        meta["source"] = path
+        if not ctx.host_info:
+            meta["error"] = ("the slow log is a file on the database server, and the "
+                             "collector did not run there")
+        else:
+            try:
+                lines, read, size = slowlog.read_tail(path)
+                meta["bytes_read"], meta["file_size"] = str(read), str(size)
+                summary = slowlog.summarize(slowlog.parse(lines))
+            except OSError as error:
+                meta["error"] = str(error)
+    if summary is not None:
+        columns, rows, stats = summary
+        meta.update(stats)
+        ctx.write("slow_log_summary",
+                  f"-----slow query log statements by total time, from {meta['source']}=====\n"
+                  + format_batch(columns, rows))
+    ctx.write("slow_log_meta", "".join(
+        f"{k}\t{str(v).replace(chr(9), ' ').replace(chr(10), ' ')}\n" for k, v in meta.items()))
 
 
 def _sql_string(value):
@@ -479,7 +666,8 @@ SELECT
   s1.table_name,
   s1.index_name AS duplicate_index,
   s2.index_name AS covered_by_index,
-  GROUP_CONCAT(s1.column_name ORDER BY s1.seq_in_index) AS duplicate_columns
+  GROUP_CONCAT(s1.column_name ORDER BY s1.seq_in_index) AS duplicate_columns,
+  IF(MIN(s1.non_unique) = 0, 'YES', 'NO') AS is_unique
 FROM information_schema.statistics s1
 JOIN information_schema.statistics s2
   ON s1.table_schema = s2.table_schema
@@ -487,6 +675,7 @@ JOIN information_schema.statistics s2
  AND s1.seq_in_index = s2.seq_in_index
  AND s1.column_name = s2.column_name
  AND s1.index_name <> s2.index_name
+ AND s1.index_type = s2.index_type
 WHERE s1.table_schema NOT IN ('mysql','information_schema','performance_schema','sys')
 GROUP BY s1.table_schema, s1.table_name, s1.index_name, s2.index_name
 HAVING COUNT(*) = (
@@ -540,14 +729,34 @@ ANALYSIS_QUERIES = (
     ("accounts_from_any_host", "SELECT user, host FROM mysql.user WHERE host='%' OR host=''"),
     ("pfs_hosts_blocked", "SELECT IP, HOST, COUNT_HOST_BLOCKED_ERRORS FROM performance_schema.host_cache WHERE COUNT_HOST_BLOCKED_ERRORS > 0"),
     ("pfs_tmp_to_disk", "SELECT schema_name, SUBSTR(digest_text,1,120) statement, count_star, sum_created_tmp_disk_tables, sum_created_tmp_tables FROM performance_schema.events_statements_summary_by_digest WHERE sum_created_tmp_disk_tables > 0 OR sum_created_tmp_tables > 0 ORDER BY sum_created_tmp_disk_tables DESC LIMIT 20"),
+    # Where the server's time goes, and which statements read far more rows than
+    # they return: a missing index shows as millions examined for a few sent.
+    ("pfs_statements_by_time", "SELECT schema_name, SUBSTR(digest_text,1,300) AS statement, count_star, ROUND(sum_timer_wait/1e12,3) AS total_s, ROUND(avg_timer_wait/1e9,2) AS avg_ms, ROUND(max_timer_wait/1e9,2) AS max_ms, sum_rows_examined, sum_rows_sent, sum_rows_affected, sum_no_index_used, sum_no_good_index_used, sum_created_tmp_disk_tables, sum_sort_merge_passes, sum_errors, first_seen, last_seen FROM performance_schema.events_statements_summary_by_digest ORDER BY sum_timer_wait DESC LIMIT 25"),
+    ("pfs_statements_by_rows_examined", "SELECT schema_name, SUBSTR(digest_text,1,300) AS statement, count_star, ROUND(sum_timer_wait/1e12,3) AS total_s, ROUND(avg_timer_wait/1e9,2) AS avg_ms, ROUND(max_timer_wait/1e9,2) AS max_ms, sum_rows_examined, sum_rows_sent, sum_rows_affected, sum_no_index_used, sum_no_good_index_used, sum_created_tmp_disk_tables, sum_sort_merge_passes, sum_errors, first_seen, last_seen FROM performance_schema.events_statements_summary_by_digest ORDER BY sum_rows_examined DESC LIMIT 15"),
+
+    # Size on disk. information_schema.tables leaves out full-text indexes'
+    # auxiliary tables (FTS_<table id in hex>_...) and vector indexes' hidden
+    # tables (<table>#i#01), and can show next to nothing for a table whose large
+    # columns are stored off-page. The tablespaces are what occupies disk and
+    # competes for the buffer pool. Needs PROCESS.
+    ("innodb_tablespaces", "SELECT ts.name AS tablespace, ts.file_size, ts.allocated_size, owner.name AS fts_owner FROM information_schema.innodb_sys_tablespaces ts LEFT JOIN information_schema.innodb_sys_tables owner ON ts.name LIKE '%/FTS\\_%' AND owner.table_id = CONV(SUBSTRING(SUBSTRING_INDEX(ts.name,'/',-1),5,16),16,10) ORDER BY ts.file_size DESC"),
+
+    # Events from mysql.event, which SELECT covers: information_schema.events and
+    # SHOW EVENTS need the EVENT privilege, which a read-only account lacks.
+    # mysql.event stores times in UTC; the _local columns are in the session's
+    # time zone, the server's own unless configured otherwise, as the charts are.
+    ("mariadb_events", "SELECT db, name, status, IF(interval_value IS NULL, CONCAT('AT ', CONVERT_TZ(execute_at, '+00:00', @@session.time_zone)), CONCAT('EVERY ', interval_value, ' ', interval_field)) AS schedule, starts AS starts_utc, last_executed AS last_executed_utc, definer, on_completion, SUBSTR(body,1,300) AS body, CONVERT_TZ(starts, '+00:00', @@session.time_zone) AS starts_local, CONVERT_TZ(last_executed, '+00:00', @@session.time_zone) AS last_executed_local FROM mysql.event ORDER BY db, name"),
 
     # Object inventory. Counts of things the schema dump contains only as DDL
     # text, plus schemas that hold no tables and so never appear in a size query.
-    ("object_counts", "SELECT 'schemas' AS object, COUNT(*) AS count FROM information_schema.schemata WHERE schema_name NOT IN ('mysql','information_schema','performance_schema','sys') UNION ALL SELECT 'base_tables', COUNT(*) FROM information_schema.tables WHERE table_type='BASE TABLE' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') UNION ALL SELECT 'views', COUNT(*) FROM information_schema.views WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys') UNION ALL SELECT 'routines', COUNT(*) FROM information_schema.routines WHERE routine_schema NOT IN ('mysql','sys') UNION ALL SELECT 'triggers', COUNT(*) FROM information_schema.triggers WHERE trigger_schema NOT IN ('mysql','sys') UNION ALL SELECT 'events', COUNT(*) FROM information_schema.events WHERE event_schema NOT IN ('mysql','sys') UNION ALL SELECT 'sequences', COUNT(*) FROM information_schema.tables WHERE table_type='SEQUENCE' UNION ALL SELECT 'user_accounts', COUNT(*) FROM mysql.user UNION ALL SELECT 'estimated_rows', COALESCE(SUM(table_rows),0) FROM information_schema.tables WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys')"),
+    ("object_counts", "SELECT 'schemas' AS object, COUNT(*) AS count FROM information_schema.schemata WHERE schema_name NOT IN ('mysql','information_schema','performance_schema','sys') UNION ALL SELECT 'base_tables', COUNT(*) FROM information_schema.tables WHERE table_type='BASE TABLE' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') UNION ALL SELECT 'views', COUNT(*) FROM information_schema.views WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys') UNION ALL SELECT 'routines', COUNT(*) FROM information_schema.routines WHERE routine_schema NOT IN ('mysql','sys') UNION ALL SELECT 'triggers_visible', COUNT(*) FROM information_schema.triggers WHERE trigger_schema NOT IN ('mysql','sys') UNION ALL SELECT 'events', COUNT(*) FROM mysql.event WHERE db NOT IN ('mysql','sys') UNION ALL SELECT 'sequences', COUNT(*) FROM information_schema.tables WHERE table_type='SEQUENCE' UNION ALL SELECT 'user_accounts', COUNT(*) FROM mysql.user UNION ALL SELECT 'estimated_rows', COALESCE(SUM(table_rows),0) FROM information_schema.tables WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys')"),
     ("schemas_all", "SELECT s.schema_name, s.default_character_set_name, s.default_collation_name, COUNT(t.table_name) AS tables FROM information_schema.schemata s LEFT JOIN information_schema.tables t ON t.table_schema=s.schema_name AND t.table_type='BASE TABLE' WHERE s.schema_name NOT IN ('mysql','information_schema','performance_schema','sys') GROUP BY s.schema_name, s.default_character_set_name, s.default_collation_name ORDER BY s.schema_name"),
 
     # MariaDB feature adoption. Returns only what is in use; the report derives
     # "available but not in use" by subtracting from the known feature list.
+    # information_schema only, so that an account without SELECT on mysql still
+    # gets this; triggers and events there need TRIGGER and EVENT, so the report
+    # adds them from mariadb_trigger_files and mariadb_events.
     # JSON columns are stored as LONGTEXT with a json_valid() CHECK constraint,
     # so they cannot be found through information_schema.columns.data_type.
     ("mariadb_features_in_use", "SELECT 'VECTOR columns' AS feature, CONCAT(table_schema,'.',table_name,'.',column_name) AS location FROM information_schema.columns WHERE data_type='vector' "
@@ -558,9 +767,9 @@ ANALYSIS_QUERIES = (
         "UNION ALL SELECT 'CHECK constraints', CONCAT(constraint_schema,'.',table_name,'.',constraint_name) FROM information_schema.check_constraints WHERE check_clause NOT LIKE '%json_valid%' AND constraint_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
         "UNION ALL SELECT 'Generated columns', CONCAT(table_schema,'.',table_name,'.',column_name) FROM information_schema.columns WHERE is_generated<>'NEVER' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
         "UNION ALL SELECT 'Invisible columns', CONCAT(table_schema,'.',table_name,'.',column_name) FROM information_schema.columns WHERE extra LIKE '%INVISIBLE%' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
-        "UNION ALL SELECT 'Full-text indexes', CONCAT(table_schema,'.',table_name,'.',index_name) FROM information_schema.statistics WHERE index_type='FULLTEXT' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
-        "UNION ALL SELECT 'Spatial indexes', CONCAT(table_schema,'.',table_name,'.',index_name) FROM information_schema.statistics WHERE index_type='SPATIAL' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
-        "UNION ALL SELECT 'Vector indexes', CONCAT(table_schema,'.',table_name,'.',index_name) FROM information_schema.statistics WHERE index_type='VECTOR' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
+        "UNION ALL SELECT DISTINCT 'Full-text indexes', CONCAT(table_schema,'.',table_name,'.',index_name) FROM information_schema.statistics WHERE index_type='FULLTEXT' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
+        "UNION ALL SELECT DISTINCT 'Spatial indexes', CONCAT(table_schema,'.',table_name,'.',index_name) FROM information_schema.statistics WHERE index_type='SPATIAL' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
+        "UNION ALL SELECT DISTINCT 'Vector indexes', CONCAT(table_schema,'.',table_name,'.',index_name) FROM information_schema.statistics WHERE index_type='VECTOR' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
         "UNION ALL SELECT 'Triggers', CONCAT(trigger_schema,'.',trigger_name) FROM information_schema.triggers WHERE trigger_schema NOT IN ('mysql','sys') "
         "UNION ALL SELECT 'Views', CONCAT(table_schema,'.',table_name) FROM information_schema.views WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
         "UNION ALL SELECT 'Stored routines', CONCAT(routine_schema,'.',routine_name) FROM information_schema.routines WHERE routine_schema NOT IN ('mysql','sys') "
@@ -576,4 +785,8 @@ ANALYSIS_QUERIES = (
     ("security_accounts", "SELECT user, host, plugin, password_expired, is_role FROM mysql.user ORDER BY user, host"),
     ("security_admin_grants", "SELECT user, host, CONCAT_WS(',', IF(Super_priv='Y','SUPER',NULL), IF(File_priv='Y','FILE',NULL), IF(Process_priv='Y','PROCESS',NULL), IF(Shutdown_priv='Y','SHUTDOWN',NULL), IF(Reload_priv='Y','RELOAD',NULL), IF(Create_user_priv='Y','CREATE USER',NULL), IF(Grant_priv='Y','GRANT OPTION',NULL)) AS admin_privileges FROM mysql.user WHERE user<>'root' AND is_role='N' AND (Super_priv='Y' OR File_priv='Y' OR Process_priv='Y' OR Shutdown_priv='Y' OR Reload_priv='Y' OR Create_user_priv='Y' OR Grant_priv='Y')"),
     ("security_shared_passwords", "SELECT GROUP_CONCAT(CONCAT(user,'@',host)) AS accounts, COUNT(*) AS sharing FROM mysql.user WHERE authentication_string<>'' AND is_role='N' GROUP BY authentication_string HAVING COUNT(*) > 1"),
+    # Accounts that log in with no password at all. Read from global_priv (10.4+)
+    # because only it says whether an account is locked, as mariadb.sys is.
+    # JSON_VALUE gives 1 for a JSON true.
+    ("security_empty_passwords", "SELECT user, host, IFNULL(JSON_VALUE(priv,'$.plugin'),'mysql_native_password') AS plugin FROM mysql.global_priv WHERE IFNULL(JSON_VALUE(priv,'$.plugin'),'mysql_native_password') IN ('mysql_native_password','mysql_old_password') AND IFNULL(JSON_VALUE(priv,'$.authentication_string'),'') = '' AND IFNULL(JSON_VALUE(priv,'$.account_locked'),'') NOT IN ('1','true') AND IFNULL(JSON_VALUE(priv,'$.is_role'),'') NOT IN ('1','true') ORDER BY user, host"),
 )
