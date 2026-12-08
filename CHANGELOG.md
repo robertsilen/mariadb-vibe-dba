@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The busy/quiet verdict on the metrics window leaves out the collector's own sampling,
+  about 2 statements a second. An idle server was reported as an active window, with
+  "real work to measure". The note now gives the collector's rate, which still shows
+  in the charts.
+
 ## 1.1.0 — 2026-12-06
 
 - The collector runs as two tools of the MariaDB MCP server,

@@ -99,6 +99,11 @@ class Chart:
 class Window:
     start: datetime | None = None
     stop: datetime | None = None
+    # Statements the collector itself sent while sampling, and how many SQL
+    # streams it sampled. Both feed the server's own counters, so they must be
+    # taken out before the window is judged busy or quiet.
+    collector_statements: int = 0
+    collector_streams: int = 0
 
     @property
     def duration_s(self) -> float | None:
@@ -228,7 +233,31 @@ def read_window(metrics_dir: Path) -> Window:
         window.start = parse_timestamp(start.read_text(errors="replace"))
     if stop and stop.exists():
         window.stop = parse_timestamp(stop.read_text(errors="replace"))
+    window.collector_statements, window.collector_streams = count_collector_statements(metrics_dir)
     return window
+
+
+# The collector's SQL streams (metrics.py SQL_STREAMS and REPLICATION_STREAM).
+# Every sample is one statement, preceded by one #TS marker.
+COLLECTOR_SQL_STREAMS = (
+    "global_status.out",
+    "innodb_metrics.out",
+    "innodb_status.out",
+    "processlist.out",
+    "replica_status.out",
+)
+
+
+def count_collector_statements(metrics_dir: Path) -> tuple[int, int]:
+    """(statements, streams): what the collector itself sent while sampling."""
+    statements = streams = 0
+    for name in COLLECTOR_SQL_STREAMS:
+        path = find_metric(metrics_dir, name + ".gz", name)
+        count = sum(1 for line in open_text(path) if line.startswith("#TS"))
+        if count:
+            statements += count
+            streams += 1
+    return statements, streams
 
 
 def spread_evenly(count: int, window: Window) -> tuple[list[datetime | None], str]:
@@ -1891,16 +1920,37 @@ def window_activity_note(window: Window, env: Env, charts: list[Chart]) -> str:
     activity = window_activity(charts)
     if activity is None:
         return ""
-    mean, peak = activity["mean"], activity["max"]
+    # The collector's own sampling (SHOW GLOBAL STATUS and INNODB_METRICS every
+    # second, more every minute) counts in Questions. Left in, it makes an idle
+    # server look busy, so judge only what everything else sent. In any one
+    # sample interval it adds at most one statement per stream.
+    duration = window.duration_s
+    own = window.collector_statements / duration if duration and duration > 0 else 0.0
+    mean = max(0.0, activity["mean"] - own)
+    peak = max(0.0, activity["max"] - window.collector_streams)
+    own_note = (
+        f" This leaves out the collector's own sampling, about {format_number(own)} "
+        "statements/s, which still shows in the traffic, statement, temporary-table and "
+        "row-access charts below."
+        if own > 0 else ""
+    )
     lifetime = ""
     uptime = env.num("Uptime") if env else 0.0
     questions = env.num("Questions") if env else 0.0
     if uptime > 0 and questions > 0:
         rate = questions / uptime
+        if mean < 1.0 and rate < 1.0:
+            # Both are idle; a ratio between two near-zero rates means nothing.
+            comparison = "typical of"
+        elif mean > rate * 1.5:
+            comparison = "busier than"
+        elif mean * 1.5 < rate:
+            comparison = "quieter than"
+        else:
+            comparison = "typical of"
         lifetime = (
             f" The lifetime average is {format_number(rate)}/s, so this window was "
-            f"{'busier than' if mean > rate * 1.5 else 'quieter than' if mean * 1.5 < rate else 'typical of'}"
-            " the server's usual state."
+            f"{comparison} the server's usual state."
         )
     if mean < 1.0:
         return (
@@ -1908,12 +1958,12 @@ def window_activity_note(window: Window, env: Env, charts: list[Chart]) -> str:
             f"average, peaking at {format_number(peak)}/s.</strong> Almost nothing ran while this "
             "was collected, so the charts cannot support a workload conclusion and the absence of "
             "problems here is not evidence that there are none. Re-run during a busy period."
-            f"{lifetime}</p>"
+            f"{own_note}{lifetime}</p>"
         )
     return (
         f'<p class="caveat"><strong>Active window: {format_number(mean)} statements/s on average, '
         f"peaking at {format_number(peak)}/s.</strong> There was real work to measure, so the "
-        f"sampled charts below describe genuine behaviour.{lifetime}</p>"
+        f"sampled charts below describe genuine behaviour.{own_note}{lifetime}</p>"
     )
 
 
