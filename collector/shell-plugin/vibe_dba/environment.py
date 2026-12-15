@@ -5,7 +5,7 @@ import os
 import platform
 import re
 
-from vibe_dba import slowlog
+from vibe_dba import errorlog, slowlog
 from vibe_dba.common import format_batch, quote_identifier
 
 
@@ -588,8 +588,28 @@ def collect_config_files(ctx):
             ctx.write("error_log_tail", "".join(tail))
         except OSError as error:
             ctx.write("error_log_tail", f"\nERROR: {error}\n")
+        collect_error_log_summary(ctx, error_log)
     ctx.capture_command("tmpdir_lsof_deleted",
                         "pidof mysqld mariadbd | xargs -r lsof -p | grep deleted", shell=True)
+
+
+def collect_error_log_summary(ctx, path):
+    """Every kind of message in the error log, counted, with the server's starts
+    and crash recoveries. The tail alone can hold a single flood of one warning."""
+    meta = {"source": path}
+    try:
+        lines, read, size = errorlog.read_tail(path)
+        meta["bytes_read"], meta["file_size"] = str(read), str(size)
+        columns, rows, stats = errorlog.summarize(lines)
+    except OSError as error:
+        meta["error"] = str(error)
+    else:
+        meta.update(stats)
+        ctx.write("error_log_summary",
+                  f"-----error log messages by kind, from {path}=====\n"
+                  + format_batch(columns, rows))
+    ctx.write("error_log_meta", "".join(
+        f"{k}\t{str(v).replace(chr(9), ' ').replace(chr(10), ' ')}\n" for k, v in meta.items()))
 
 
 def _copy_includes(ctx, base_path, content):
@@ -721,7 +741,7 @@ ANALYSIS_QUERIES = (
     ("tables_without_primarykey", "SELECT t.table_schema, t.table_name, t.table_rows FROM information_schema.tables t LEFT JOIN information_schema.statistics s ON t.table_schema=s.table_schema AND t.table_name=s.table_name AND s.index_name='PRIMARY' WHERE s.table_name IS NULL AND t.table_type='BASE TABLE' AND t.engine='InnoDB'"),
     ("tables_with_partitions", "SELECT COUNT(*) partitions, table_schema, table_name, partition_expression FROM information_schema.PARTITIONS WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys') GROUP BY table_schema, table_name, partition_expression HAVING COUNT(*) > 1"),
     ("mariadb_autoincrement_fill", "SELECT c.table_schema, c.table_name, c.column_name, c.data_type, c.column_type, t.auto_increment FROM information_schema.columns c JOIN information_schema.tables t USING (table_schema, table_name) WHERE c.extra='auto_increment' AND c.table_schema NOT IN ('mysql','information_schema','performance_schema','sys') ORDER BY t.auto_increment DESC"),
-    ("mariadb_full_text", "SELECT table_schema, table_name, column_name FROM information_schema.statistics WHERE index_type='FULLTEXT'"),
+    ("mariadb_full_text", "SELECT table_schema, table_name, index_name, column_name FROM information_schema.statistics WHERE index_type='FULLTEXT' ORDER BY table_schema, table_name, index_name, seq_in_index"),
     ("mariadb_innodb_row_format", "SELECT table_schema, table_name, row_format FROM information_schema.tables WHERE engine='InnoDB'"),
     ("mariadb_innodb_free_space", "SELECT table_schema, table_name, ROUND(data_free/1024/1024,2) data_free_mb FROM information_schema.tables WHERE engine='InnoDB' AND data_free > 100*1024*1024"),
     ("non_local_root_accounts", "SELECT user, host FROM mysql.user WHERE user='root' AND host NOT IN ('localhost','127.0.0.1','::1')"),
@@ -766,10 +786,11 @@ ANALYSIS_QUERIES = (
         "UNION ALL SELECT 'JSON columns', CONCAT(constraint_schema,'.',table_name,'.',constraint_name) FROM information_schema.check_constraints WHERE check_clause LIKE '%json_valid%' AND constraint_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
         "UNION ALL SELECT 'CHECK constraints', CONCAT(constraint_schema,'.',table_name,'.',constraint_name) FROM information_schema.check_constraints WHERE check_clause NOT LIKE '%json_valid%' AND constraint_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
         "UNION ALL SELECT 'Generated columns', CONCAT(table_schema,'.',table_name,'.',column_name) FROM information_schema.columns WHERE is_generated<>'NEVER' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
+        "UNION ALL SELECT 'Compressed columns', CONCAT(table_schema,'.',table_name,'.',column_name) FROM information_schema.columns WHERE column_type LIKE '%COMPRESSED%' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
         "UNION ALL SELECT 'Invisible columns', CONCAT(table_schema,'.',table_name,'.',column_name) FROM information_schema.columns WHERE extra LIKE '%INVISIBLE%' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
-        "UNION ALL SELECT DISTINCT 'Full-text indexes', CONCAT(table_schema,'.',table_name,'.',index_name) FROM information_schema.statistics WHERE index_type='FULLTEXT' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
-        "UNION ALL SELECT DISTINCT 'Spatial indexes', CONCAT(table_schema,'.',table_name,'.',index_name) FROM information_schema.statistics WHERE index_type='SPATIAL' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
-        "UNION ALL SELECT DISTINCT 'Vector indexes', CONCAT(table_schema,'.',table_name,'.',index_name) FROM information_schema.statistics WHERE index_type='VECTOR' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
+        "UNION ALL SELECT 'Full-text indexes', CONCAT(table_schema,'.',table_name,'.',index_name,' (',GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ', '),')') FROM information_schema.statistics WHERE index_type='FULLTEXT' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') GROUP BY table_schema, table_name, index_name "
+        "UNION ALL SELECT 'Spatial indexes', CONCAT(table_schema,'.',table_name,'.',index_name,' (',GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ', '),')') FROM information_schema.statistics WHERE index_type='SPATIAL' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') GROUP BY table_schema, table_name, index_name "
+        "UNION ALL SELECT 'Vector indexes', CONCAT(table_schema,'.',table_name,'.',index_name,' (',GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ', '),')') FROM information_schema.statistics WHERE index_type='VECTOR' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') GROUP BY table_schema, table_name, index_name "
         "UNION ALL SELECT 'Triggers', CONCAT(trigger_schema,'.',trigger_name) FROM information_schema.triggers WHERE trigger_schema NOT IN ('mysql','sys') "
         "UNION ALL SELECT 'Views', CONCAT(table_schema,'.',table_name) FROM information_schema.views WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
         "UNION ALL SELECT 'Stored routines', CONCAT(routine_schema,'.',routine_name) FROM information_schema.routines WHERE routine_schema NOT IN ('mysql','sys') "
@@ -784,7 +805,7 @@ ANALYSIS_QUERIES = (
     # Security. mysql.user is a view over global_priv on MariaDB 10.4+.
     ("security_accounts", "SELECT user, host, plugin, password_expired, is_role FROM mysql.user ORDER BY user, host"),
     ("security_admin_grants", "SELECT user, host, CONCAT_WS(',', IF(Super_priv='Y','SUPER',NULL), IF(File_priv='Y','FILE',NULL), IF(Process_priv='Y','PROCESS',NULL), IF(Shutdown_priv='Y','SHUTDOWN',NULL), IF(Reload_priv='Y','RELOAD',NULL), IF(Create_user_priv='Y','CREATE USER',NULL), IF(Grant_priv='Y','GRANT OPTION',NULL)) AS admin_privileges FROM mysql.user WHERE user<>'root' AND is_role='N' AND (Super_priv='Y' OR File_priv='Y' OR Process_priv='Y' OR Shutdown_priv='Y' OR Reload_priv='Y' OR Create_user_priv='Y' OR Grant_priv='Y')"),
-    ("security_shared_passwords", "SELECT GROUP_CONCAT(CONCAT(user,'@',host)) AS accounts, COUNT(*) AS sharing FROM mysql.user WHERE authentication_string<>'' AND is_role='N' GROUP BY authentication_string HAVING COUNT(*) > 1"),
+    ("security_shared_passwords", "SELECT GROUP_CONCAT(CONCAT(user,'@',host)) AS accounts, COUNT(*) AS sharing FROM mysql.user WHERE authentication_string NOT IN ('','invalid') AND is_role='N' GROUP BY authentication_string HAVING COUNT(*) > 1"),
     # Accounts that log in with no password at all. Read from global_priv (10.4+)
     # because only it says whether an account is locked, as mariadb.sys is.
     # JSON_VALUE gives 1 for a JSON true.

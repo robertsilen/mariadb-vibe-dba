@@ -41,7 +41,8 @@ from typing import Callable, Iterable
 SERIES_COLORS = 8
 
 # Timestamp formats written by the collector.
-TS_FORMATS = ("%Y-%m-%d_%H-%M-%S", "%Y-%m-%d %H:%M:%S")
+# The last is the error log's older format.
+TS_FORMATS = ("%Y-%m-%d_%H-%M-%S", "%Y-%m-%d %H:%M:%S", "%y%m%d %H:%M:%S")
 
 # MariaDB Foundation logo. Two variants: the standard one for the light theme and
 # the inverted one (white wordmark) for dark, swapped by CSS. Loaded from the web
@@ -114,6 +115,22 @@ class RedoPressure:
 
 
 @dataclass
+class DeadlockTransaction:
+    account: str = ""
+    statement: str = ""
+    waits_for: str = ""
+
+
+@dataclass
+class Deadlock:
+    """The LATEST DETECTED DEADLOCK section of SHOW ENGINE INNODB STATUS."""
+    key: str
+    time: datetime | None
+    transactions: list[DeadlockTransaction] = field(default_factory=list)
+    rolled_back: int = 0
+
+
+@dataclass
 class Window:
     start: datetime | None = None
     stop: datetime | None = None
@@ -124,6 +141,9 @@ class Window:
     collector_streams: int = 0
     # Set by build_charts from the global status samples.
     redo: RedoPressure | None = None
+    # Distinct deadlocks seen in the InnoDB status samples, and how many samples.
+    deadlocks: list[Deadlock] = field(default_factory=list)
+    innodb_status_samples: int = 0
 
     @property
     def duration_s(self) -> float | None:
@@ -254,6 +274,20 @@ def read_window(metrics_dir: Path) -> Window:
     if stop and stop.exists():
         window.stop = parse_timestamp(stop.read_text(errors="replace"))
     window.collector_statements, window.collector_streams = count_collector_statements(metrics_dir)
+    status = find_metric(metrics_dir, "innodb_status.out.gz", "innodb_status.out")
+    samples = []
+    current: list[str] = []
+    for line in open_text(status):
+        if line.startswith("#TS"):
+            if current:
+                samples.append("".join(current))
+            current = []
+            continue
+        current.append(line)
+    if current:
+        samples.append("".join(current))
+    window.innodb_status_samples = len(samples)
+    window.deadlocks = merge_deadlocks(parse_deadlock(text) for text in samples)
     return window
 
 
@@ -778,6 +812,103 @@ def innodb_metric_charts(samples: Samples) -> list[Chart]:
     ]
 
 
+_DEADLOCK_SECTION_END = re.compile(
+    r"^(TRANSACTIONS|FILE I/O|INSERT BUFFER AND ADAPTIVE HASH INDEX|LOG|BUFFER POOL AND MEMORY|"
+    r"ROW OPERATIONS|END OF INNODB MONITOR OUTPUT)$")
+_DEADLOCK_THREAD = re.compile(r"^MariaDB thread id \d+, OS thread handle \d+, query id \d+ (\S+) (\S+)")
+_RECORD_LOCK = re.compile(
+    r"^RECORD LOCKS .*? index (\S+) of table (\S+)(?: /\* Partition (\S+) \*/)? trx id \S+ (.*)$")
+_TABLE_LOCK = re.compile(r"^TABLE LOCK table (\S+) trx id \S+ (.*)$")
+
+
+def parse_deadlock(status: str) -> Deadlock | None:
+    """The latest deadlock in one SHOW ENGINE INNODB STATUS output, if any."""
+    at = status.find("LATEST DETECTED DEADLOCK")
+    if at < 0:
+        return None
+    lines = status[at:].splitlines()[1:]
+    lines = [line for line in lines if not re.fullmatch(r"-+", line.strip())]
+    if not lines:
+        return None
+    key = lines[0].strip()
+    deadlock = Deadlock(key=key, time=parse_timestamp(key[:19]))
+    tx: DeadlockTransaction | None = None
+    state = ""
+    statement: list[str] = []
+    for line in lines[1:]:
+        if _DEADLOCK_SECTION_END.match(line.strip()):
+            break
+        if line.startswith("*** ("):
+            match = re.match(r"^\*\*\* \((\d+)\) TRANSACTION:", line)
+            if match:
+                tx = DeadlockTransaction()
+                deadlock.transactions.append(tx)
+                state, statement = "header", []
+            continue
+        if line.startswith("*** WE ROLL BACK TRANSACTION"):
+            match = re.search(r"\((\d+)\)", line)
+            deadlock.rolled_back = int(match.group(1)) if match else 0
+            break
+        if line.startswith("*** WAITING FOR THIS LOCK"):
+            if tx is not None and statement and not tx.statement:
+                tx.statement = literal_free(" ".join(statement))
+            state = "waiting"
+            continue
+        if line.startswith("*** "):
+            if tx is not None and statement and not tx.statement:
+                tx.statement = literal_free(" ".join(statement))
+            state = "other"
+            continue
+        if tx is None:
+            continue
+        if state == "header":
+            match = _DEADLOCK_THREAD.match(line)
+            if match:
+                host, user = match.groups()
+                tx.account = f"{user}@{host}"
+                state = "statement"
+            continue
+        if state == "statement":
+            statement.append(line.strip())
+            continue
+        if state == "waiting" and not tx.waits_for:
+            match = _RECORD_LOCK.match(line)
+            if match:
+                index, table, partition, mode = match.groups()
+                mode = re.sub(r"\s*waiting$", "", mode)
+                tx.waits_for = (f"{mode} on {table}" + (f" partition {partition}" if partition else "")
+                                + f", index {index}")
+                continue
+            match = _TABLE_LOCK.match(line)
+            if match:
+                table, mode = match.groups()
+                mode = re.sub(r"\s*waiting$", "", mode)
+                tx.waits_for = f"table {mode} on {table}"
+    return deadlock if deadlock.transactions else None
+
+
+def merge_deadlocks(found: Iterable[Deadlock | None]) -> list[Deadlock]:
+    """Distinct deadlocks, oldest first. Every sample repeats the latest one."""
+    seen: dict[str, Deadlock] = {}
+    for deadlock in found:
+        if deadlock is not None and deadlock.key not in seen:
+            seen[deadlock.key] = deadlock
+    return sorted(seen.values(), key=lambda d: d.time or datetime.min)
+
+
+_SQL_STRING = re.compile(r"'(?:[^'\\]|\\.|'')*'?|\"(?:[^\"\\]|\\.)*\"?", re.S)
+_SQL_NUMBER = re.compile(r"(?<![\w`$.])(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b")
+
+
+def literal_free(sql: str) -> str:
+    """A statement with its literal values replaced by ?, so repeats group together.
+    InnoDB prints statements cut short, so a string may have no closing quote."""
+    text = _SQL_STRING.sub("?", sql)
+    text = _SQL_NUMBER.sub("?", text)
+    text = re.sub(r"\(\s*\?(?:\s*,\s*\?)+\s*\)", "(?+)", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def parse_innodb_status_transactions(path: Path | None, window: Window) -> Samples:
     """Age of the oldest active transaction in each SHOW ENGINE INNODB STATUS sample.
 
@@ -1039,11 +1170,12 @@ def render_html(
                     "interpretation is marked.",
                     ann("summary")
                     + "<h3>Overview</h3>" + render_overview(env, window)
-                    + "<h3>Workload profile</h3>" + render_workload_profile(env)),
+                    + "<h3>Workload profile</h3>" + render_workload_profile(env, window)),
             section("2", "Server Identity and Environment",
-                    "Version, host and uptime. Every other number in this report is read in "
-                    "the light of these.",
-                    render_identity(env) + render_cron(env) + ann("identity")),
+                    "Version, host, uptime and what the server logged. Every other number in "
+                    "this report is read in the light of these.",
+                    render_identity(env) + render_cron(env) + render_error_log(env)
+                    + ann("identity")),
             section("3", "InnoDB Configuration and Health",
                     "InnoDB is MariaDB's default storage engine. It decides how data is cached, "
                     "written and protected against crashes.",
@@ -1522,6 +1654,8 @@ class Env:
     files: dict[str, str] = field(default_factory=dict)
     # Analysis queries that returned an error instead of a result, by file name.
     errors: dict[str, str] = field(default_factory=dict)
+    # The statement or description each query-result file starts with.
+    queries: dict[str, str] = field(default_factory=dict)
 
     def __bool__(self) -> bool:
         return bool(self.variables or self.tables)
@@ -1571,6 +1705,11 @@ ENV_TEXT_FILES = (
     "native-duplicate-indexes",
     "crontabs",
     "collection_start",
+    "mariadb_collect_start",
+    "error_log_tail",
+    "error_log_meta",
+    "mariadb_schema",
+    "mariadb_innodb_status",
 )
 
 
@@ -1606,6 +1745,7 @@ def load_env(root: Path | None) -> Env:
             rows = parse_result_table(raw)
             if rows is not None:
                 env.tables[name] = rows
+                env.queries[name] = raw[5:raw.find("=====")]
                 body = raw[raw.find("=====") + 5:].lstrip("\n")
                 if body.startswith("ERROR"):
                     env.errors[name] = body.splitlines()[0]
@@ -1751,6 +1891,7 @@ ADOPTABLE_FEATURES: list[tuple[str, str, str]] = [
     ("Spatial indexes", "5.3+", "geometry search"),
     ("Partitioned tables", "5.1+", "large tables split for pruning and retention"),
     ("Page compression", "10.1+", "on-disk compression for InnoDB"),
+    ("Compressed columns", "10.3+", "per-column compression for large text and blob values"),
     ("Triggers", "5.0+", "automatic action on insert, update or delete"),
     ("Views", "5.0+", "stored queries presented as tables"),
     ("Stored routines", "5.0+", "procedures and functions in the server"),
@@ -1889,6 +2030,51 @@ def datadir_size(env: Env) -> str:
     return raw.split()[0]
 
 
+def server_start(env: Env) -> datetime | None:
+    """When the server last started: the collection time less its uptime."""
+    uptime = env.num("Uptime")
+    at = (parse_timestamp(env.text("mariadb_collect_start"))
+          or parse_timestamp(env.text("collection_start")))
+    if not uptime or at is None:
+        return None
+    return at - timedelta_seconds(uptime)
+
+
+def start_near_window(env: Env, window: Window) -> float | None:
+    """Seconds from the server's start to the start of the metrics window, when
+    the server started shortly before it, or during it (negative). None otherwise.
+
+    Then the counters "since the last restart" cover little more than the window,
+    and say nothing about the server's usual state."""
+    start = server_start(env)
+    if start is None or window.start is None:
+        return None
+    lead = (window.start - start).total_seconds()
+    if lead < max(3600.0, window.duration_s or 0.0):
+        return lead
+    return None
+
+
+def start_text(env: Env, window: Window) -> str:
+    """'15:19:58, 21s before the metrics window began', or ''."""
+    lead = start_near_window(env, window)
+    start = server_start(env)
+    if lead is None or start is None:
+        return ""
+    when = (f"{format_duration(lead)} before the metrics window began" if lead > 0
+            else f"{format_duration(-lead)} into the metrics window" if lead < 0
+            else "as the metrics window began")
+    return f"{start:%Y-%m-%d %H:%M:%S}, {when}"
+
+
+def recent_start_caveat(env: Env, window: Window) -> str:
+    text = start_text(env, window)
+    if not text:
+        return ""
+    return (f" The server started at {html.escape(text)}, so these counters cover only "
+            f"{html.escape(human_uptime(env.num('Uptime')))} and say little about its usual load.")
+
+
 def render_overview(env: Env, window: Window) -> str:
     uptime = env.num("Uptime")
     schemas = {r.get("object"): r.get("count", "0") for r in env.table("object_counts")}
@@ -1917,7 +2103,9 @@ def render_overview(env: Env, window: Window) -> str:
 
     rows = [
         ["Version", html.escape(env.var("version", "unknown"))],
-        ["Uptime", html.escape(human_uptime(uptime)) if uptime else "unknown"],
+        ["Uptime", (html.escape(human_uptime(uptime)) if uptime else "unknown")
+         + (f"; started at {html.escape(start_text(env, window))}"
+            if start_text(env, window) else "")],
         ["Databases", f"{schemas.get('schemas','?')} user databases, {size_text}"],
         ["Tables", f"{schemas.get('base_tables','?')} tables, ~{html.escape(human_count(float(schemas.get('estimated_rows', 0) or 0)))} rows"],
         ["Connections", f"peak {human_count(env.num('Max_used_connections'))} of {html.escape(env.var('max_connections','?'))} configured"],
@@ -1931,7 +2119,7 @@ def render_overview(env: Env, window: Window) -> str:
     return table_html(["Area", "Observation"], rows)
 
 
-def render_workload_profile(env: Env) -> str:
+def render_workload_profile(env: Env, window: Window) -> str:
     reads = env.num("Com_select")
     writes = env.num("Com_insert") + env.num("Com_update") + env.num("Com_delete") + env.num("Com_replace")
     total = reads + writes
@@ -1945,7 +2133,8 @@ def render_workload_profile(env: Env) -> str:
     ]
     note = (
         '<p class="caveat">These are cumulative counters since the last restart, not a '
-        "measurement of current behaviour. Use the sampled charts in section 5 for that.</p>"
+        "measurement of current behaviour. Use the sampled charts in section 5 for that."
+        + recent_start_caveat(env, window) + "</p>"
     )
     return table_html(["Mix", "Statements", "Share"], rows) + note
 
@@ -2197,6 +2386,129 @@ def render_cron(env: Env) -> str:
             + left_out)
 
 
+# The error log as the collector's errorlog.py summarises it. Older collections
+# kept only the tail, which the report summarises the same way.
+_ERROR_LOG_LINE = re.compile(
+    r"^(?P<time>\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2}:\d{2}|\d{6}\s+\d{1,2}:\d{2}:\d{2})"
+    r"(?:\s+\S+)?\s+\[(?P<severity>[A-Za-z]+)\]\s?(?P<message>.*)$")
+_ERROR_LOG_SEVERITY = {"error": "ERROR", "warning": "Warning", "note": "Note", "system": "Note"}
+
+
+def error_log_kind(message: str) -> str:
+    text = re.sub(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|`[^`]*`", "?", message)
+    text = re.sub(r"\b0x[0-9a-fA-F]+\b", "?", text)
+    text = re.sub(r"\b\d+(?:\.\d+)*\b", "?", text)
+    return re.sub(r"\s+", " ", text).strip()[:200]
+
+
+def summarize_error_tail(text: str) -> tuple[list[dict[str, str]], dict[str, str]]:
+    """The collected tail of the error log, grouped like the collector's summary."""
+    groups: dict[tuple[str, str], dict[str, str]] = {}
+    stats = {"messages": 0, "first": "", "last": "", "lines": 0, "starts": 0,
+             "last_start": "", "crash_recoveries": 0, "last_crash_recovery": ""}
+    recovering = False
+    for line in text.splitlines():
+        stats["lines"] += 1
+        match = _ERROR_LOG_LINE.match(line)
+        if not match:
+            continue
+        when = " ".join(match.group("time").split())
+        severity = _ERROR_LOG_SEVERITY.get(match.group("severity").lower(), match.group("severity"))
+        message = match.group("message").strip()
+        stats["messages"] += 1
+        stats["first"] = stats["first"] or when
+        stats["last"] = when
+        if "ready for connections" in message:
+            stats["starts"] += 1
+            stats["last_start"] = when
+            recovering = False
+        elif re.search(r"Starting crash recovery|Recovering after a crash", message) and not recovering:
+            recovering = True
+            stats["crash_recoveries"] += 1
+            stats["last_crash_recovery"] = when
+        g = groups.setdefault((severity, error_log_kind(message)),
+                              {"count": 0, "first_seen": when, "last_seen": when})
+        g["count"] += 1
+        g["last_seen"] = when
+        g["example"] = re.sub(r"\s+", " ", message)[:300]
+    order = {"ERROR": 0, "Warning": 1, "Note": 2}
+    rows = [{"severity": sev, "message": kind_, "count": str(g["count"]),
+             "first_seen": g["first_seen"], "last_seen": g["last_seen"], "example": g["example"]}
+            for (sev, kind_), g in sorted(groups.items(),
+                                          key=lambda item: (order.get(item[0][0], 3), -item[1]["count"]))]
+    for severity in ("ERROR", "Warning", "Note"):
+        stats[severity.lower() + "s"] = sum(g["count"] for (sev, _), g in groups.items() if sev == severity)
+    return rows, {k: str(v) for k, v in stats.items()}
+
+
+def render_error_log(env: Env) -> str:
+    meta = key_values(env.text("error_log_meta"))
+    tail = env.text("error_log_tail")
+    path = env.var("log_error", "")
+    partial = ""
+    if env.checked("error_log_summary"):
+        rows, stats = env.table("error_log_summary"), meta
+        source = meta.get("source", path)
+        if meta.get("bytes_read") and meta.get("file_size") and meta["bytes_read"] != meta["file_size"]:
+            partial = (f" Only the last {human_bytes(number(meta['bytes_read']))} of the "
+                       f"{human_bytes(number(meta['file_size']))} file were read.")
+    elif meta.get("error") or tail.startswith("ERROR:"):
+        why = meta.get("error") or tail.splitlines()[0][6:].strip()
+        return ('<h3>Error log</h3><p class="unavailable"><strong>Not read.</strong> '
+                + html.escape(why[:300]) + "</p>")
+    elif tail:
+        rows, stats = summarize_error_tail(tail)
+        source = path
+        # The collector kept the last 1,000 lines; fewer means it had the whole log.
+        if number(stats["lines"]) >= 1000:
+            partial = (f" This collection kept only the last {human_count(number(stats['lines']))} "
+                       "lines, so anything older is missing, and one flood of a single message "
+                       "can fill all of them. Newer collectors count every message in the log.")
+    elif "hostInfo=false" in env.text("collector"):
+        return ('<h3>Error log</h3><p class="unavailable"><strong>Not read.</strong> The error log '
+                "is a file on the database server, and the collector did not run there.</p>")
+    else:
+        return ""
+
+    def count(key: str) -> int:
+        return int(number(stats.get(key)))
+
+    lead = (
+        f'<p class="lead">{human_count(count("messages"))} messages in {code(source or "the error log")}'
+        + (f", {html.escape(stats.get('first', ''))} to {html.escape(stats.get('last', ''))}"
+           if stats.get("first") else "")
+        + f": {human_count(count('errors'))} errors, {human_count(count('warnings'))} warnings and "
+        f"{human_count(count('notes'))} notes, grouped by message with names and numbers replaced "
+        f"by {code('?')}.{partial}</p>")
+    life = ""
+    if count("starts"):
+        life = ("The server started once in this log, at " if count("starts") == 1
+                else f"The server started {count('starts')} times in this log, last at ")
+        life += html.escape(stats.get("last_start", "")) + "."
+        recovered = stats.get("last_crash_recovery", "")
+        last_start = parse_timestamp(stats.get("last_start", ""))
+        last_recovery = parse_timestamp(recovered)
+        if last_start and last_recovery and timedelta_seconds(0) <= last_start - last_recovery <= timedelta_seconds(3600):
+            life = ('<p class="caveat"><strong>The last start followed a crash.</strong> ' + life
+                    + " Before it, InnoDB recovered from its redo log, so the server had not shut "
+                    "down cleanly: it crashed, was killed, or its machine or container stopped "
+                    "under it. The log does not say which.</p>")
+        else:
+            life = f'<p class="lead">{life}</p>'
+    shown = [r for r in rows if r.get("severity") in ("ERROR", "Warning")]
+    table_rows = [[f'<span class="sev sev-{"high" if r.get("severity") == "ERROR" else "medium"}">'
+                   f'{html.escape(r.get("severity", ""))}</span>',
+                   human_count(number(r.get("count"))),
+                   html.escape(r.get("first_seen", "")), html.escape(r.get("last_seen", "")),
+                   code(r.get("message", "")), html.escape(r.get("example", ""))]
+                  for r in shown[:20]]
+    more = len(shown) - len(table_rows)
+    return ("<h3>Error log</h3>" + lead + life
+            + table_html(["Severity", "Count", "First", "Last", "Message", "Latest example"],
+                         table_rows, "No errors or warnings.")
+            + (f'<p class="none">{more} more kinds of error or warning are not shown.</p>' if more > 0 else ""))
+
+
 def render_innodb(env: Env, window: Window) -> str:
     bp = env.num("innodb_buffer_pool_size", "variables")
     ram = total_ram_bytes(env)
@@ -2265,7 +2577,62 @@ def render_innodb(env: Env, window: Window) -> str:
         + "<h3>Durability and logging</h3>"
         + table_html(["Setting", "Value", "What it means"], durability)
         + redo_note
+        + render_deadlocks(env, window)
     )
+
+
+def render_deadlocks(env: Env, window: Window) -> str:
+    """Deadlocks: the counter, and the ones caught in the InnoDB status, grouped by
+    the statements involved."""
+    found = merge_deadlocks(list(window.deadlocks)
+                            + [parse_deadlock(env.text("mariadb_innodb_status"))])
+    total = env.num("Innodb_deadlocks")
+    counted = "Innodb_deadlocks" in env.status
+    if not found and not total:
+        return ('<h3>Deadlocks</h3><p class="none">None since the last restart.</p>'
+                if counted else "")
+    groups: dict[tuple, list[Deadlock]] = {}
+    for deadlock in found:
+        signature = tuple(sorted((t.account, t.statement[:200]) for t in deadlock.transactions))
+        groups.setdefault(signature, []).append(deadlock)
+    rows = []
+    for items in sorted(groups.values(), key=lambda d: (-len(d), d[0].time or datetime.min)):
+        last = items[-1]
+        times = [d.time for d in items if d.time]
+        if not times:
+            when = ""
+        elif len(times) == 1:
+            when = f"{times[0]:%Y-%m-%d %H:%M:%S}"
+        else:
+            end = f"{times[-1]:%H:%M:%S}" if times[-1].date() == times[0].date() else f"{times[-1]:%Y-%m-%d %H:%M:%S}"
+            when = f"{times[0]:%Y-%m-%d %H:%M:%S} to {end}"
+        if window.start and times and times[-1] < window.start:
+            when += ", before the metrics window"
+        cells = []
+        for number_, tx in enumerate(last.transactions, 1):
+            cell = (f"({number_}) " + code(tx.account or "?") + " "
+                    + code(short_statement(tx.statement or "statement not shown", 160)))
+            if tx.waits_for:
+                cell += "<br>waits for " + html.escape(tx.waits_for)
+            if number_ == last.rolled_back:
+                cell += " <strong>(rolled back)</strong>"
+            cells.append(cell)
+        rows.append([str(len(items)), html.escape(when), "<br>".join(cells)])
+    samples = window.innodb_status_samples
+    lead = (
+        '<p class="lead">'
+        + (f"{code('Innodb_deadlocks')} counts {human_count(total)} since the last restart. "
+           if counted else "")
+        + "Each deadlock rolled back one transaction, which the application had to retry or "
+        "report as an error. InnoDB keeps only the latest one, "
+        + (f"and the collector read it {samples} time{'s' if samples != 1 else ''} during the "
+           f"metrics window. The {len(found)} distinct one{'s' if len(found) != 1 else ''} it "
+           f"found {'are' if len(found) != 1 else 'is'} a sample, grouped by the statements "
+           "involved."
+           if samples else "so this is the one in the status read at collection time.")
+        + "</p>")
+    return ("<h3>Deadlocks</h3>" + lead
+            + table_html(["Seen", "When", "Transactions, as InnoDB printed them"], rows))
 
 
 def data_row(env: Env, pool: float) -> list[str]:
@@ -2287,27 +2654,75 @@ def data_row(env: Env, pool: float) -> list[str]:
             meaning + ". This collection has no tablespace sizes; newer collectors read them"]
 
 
+def lifetime_count(env: Env, name: str) -> str:
+    """A counter since the last restart, as a daily rate only when there is a day to
+    average over: a few minutes' count scaled up to a day is a guess, not a rate."""
+    count = env.num(name)
+    uptime = env.num("Uptime")
+    if uptime >= 86400:
+        return f"{human_count(count)} ({count / (uptime / 86400):.1f}/day)"
+    if uptime:
+        return f"{human_count(count)} in {human_uptime(uptime)}"
+    return human_count(count)
+
+
+# Connection_errors_* other than max_connections, and what each means.
+CONNECTION_ERRORS = {
+    "Connection_errors_accept": "accept() failed on the listening port",
+    "Connection_errors_internal": "the server could not start a thread or ran out of memory",
+    "Connection_errors_peer_address": "the client's address could not be read",
+    "Connection_errors_select": "select() or poll() failed on the listening port",
+    "Connection_errors_tcpwrap": "refused by the TCP wrappers library",
+}
+
+
 def render_connections(env: Env) -> str:
     max_conn = env.num("max_connections", "variables")
     peak = env.num("Max_used_connections")
-    uptime_days = max(env.num("Uptime") / 86400, 1 / 24)
+    peak_time = env.status.get("Max_used_connections_time", "")
+    refused = env.num("Connection_errors_max_connections")
+    aborted = env.num("Aborted_connects")
     rows = [
         ["Current connections", human_count(env.num("Threads_connected")),
          "Connections open when the collection ran"],
-        ["Peak connections", f"{human_count(peak)}" + (f" ({pct(peak, max_conn)} of the limit)" if max_conn else ""),
+        ["Peak connections", f"{human_count(peak)}" + (f" ({pct(peak, max_conn)} of the limit)" if max_conn else "")
+         + (f", at {html.escape(peak_time)}" if peak_time else ""),
          "Highest simultaneous connections since the last restart"],
         [code("max_connections"), html.escape(env.var("max_connections", "?")),
          "Configured connection limit"],
+    ]
+    if "Connection_errors_max_connections" in env.status:
+        rows.append(["Refused at the limit", lifetime_count(env, "Connection_errors_max_connections"),
+                     "Connection attempts turned away with \"Too many connections\" because "
+                     + code("max_connections") + " was reached. The application saw each one as "
+                     "an error"])
+    rows += [
         [code("thread_cache_size"), html.escape(env.var("thread_cache_size", "?")),
          "Threads kept for reuse instead of being created per connection"],
-        ["Aborted connects", f"{human_count(env.num('Aborted_connects'))} ({env.num('Aborted_connects')/uptime_days:.1f}/day)",
-         "Failed connection attempts — authentication failures, timeouts, or network issues"],
-        ["Aborted clients", f"{human_count(env.num('Aborted_clients'))} ({env.num('Aborted_clients')/uptime_days:.1f}/day)",
+        ["Aborted connects", lifetime_count(env, "Aborted_connects"),
+         "Failed connection attempts: refused at the limit, failed authentication, timeouts or "
+         "network problems"
+         + (f". {human_count(refused)} of them were refused at the limit" if refused and aborted else "")],
+        ["Aborted clients", lifetime_count(env, "Aborted_clients"),
          "Connections closed without a clean disconnect"],
         [code("skip_name_resolve"), html.escape(env.var("skip_name_resolve", "?")),
          "OFF makes the server do a reverse DNS lookup on every new connection"],
     ]
-    return table_html(["Setting / metric", "Value", "What it means"], rows)
+    for name, meaning in CONNECTION_ERRORS.items():
+        if env.num(name):
+            rows.append([code(name), lifetime_count(env, name), html.escape(meaning)])
+    note = ""
+    if refused:
+        note = (
+            '<p class="caveat"><strong>Clients were refused:</strong> '
+            f"{human_count(refused)} connection attempts got \"Too many connections\" since the last "
+            f"restart. Connections peaked at {human_count(peak)} of {human_count(max_conn)}"
+            + (f" at {html.escape(peak_time)}" if peak_time else "")
+            + ". A higher " + code("max_connections") + " helps only if the server can run that "
+            "many sessions at once. Often the cause is connections held open by slow statements "
+            "or locks, or an application with no connection pool; the error log in section 2 and "
+            "the charts in section 5 show when it happened.</p>")
+    return table_html(["Setting / metric", "Value", "What it means"], rows) + note
 
 
 def render_query_indicators(env: Env, charts_html: str, window: Window,
@@ -2315,6 +2730,22 @@ def render_query_indicators(env: Env, charts_html: str, window: Window,
     uptime = max(env.num("Uptime"), 1)
     tmp = env.num("Created_tmp_tables")
     tmp_disk = env.num("Created_tmp_disk_tables")
+    # The collector's own sampling writes temporary tables too: SHOW GLOBAL STATUS
+    # one on disk per call. Performance Schema says how many; take them out.
+    own = [r for r in env.table("pfs_tmp_to_disk") if is_collector_sample(r.get("statement", ""))]
+    own_disk = min(tmp_disk, sum(number(r.get("sum_created_tmp_disk_tables")) for r in own))
+    own_all = min(tmp, sum(number(r.get("sum_created_tmp_tables")) for r in own))
+    tmp_disk_text = f"{human_count(tmp_disk)} ({pct(tmp_disk, tmp)} of all temp tables)"
+    if own_disk:
+        tmp_disk_text += (
+            f"; {human_count(own_disk)} of them are the collector's own sampling. Without it, "
+            f"{human_count(tmp_disk - own_disk)} ({pct(tmp_disk - own_disk, tmp - own_all)})")
+    limits = (f" Here {code('tmp_table_size')} is "
+              f"{html.escape(human_bytes(env.num('tmp_table_size', 'variables')))} and "
+              f"{code('max_heap_table_size')} "
+              f"{html.escape(human_bytes(env.num('max_heap_table_size', 'variables')))}; "
+              "the smaller applies."
+              if env.var("tmp_table_size") and env.var("max_heap_table_size") else "")
     counters = [
         ["Questions", human_count(env.num("Questions")), f"{env.num('Questions')/uptime:.4f}/s",
          "Statements received since the last restart"],
@@ -2328,9 +2759,10 @@ def render_query_indicators(env: Env, charts_html: str, window: Window,
          "Sorts that spilled to disk; raising sort_buffer_size may help"],
         [code("Created_tmp_tables"), human_count(tmp), f"{tmp/uptime:.4f}/s",
          "Temporary tables built in memory"],
-        [code("Created_tmp_disk_tables"),
-         f"{human_count(tmp_disk)} ({pct(tmp_disk, tmp)} of all temp tables)", f"{tmp_disk/uptime:.4f}/s",
-         "Temporary tables that spilled to disk; raise tmp_table_size and max_heap_table_size"],
+        [code("Created_tmp_disk_tables"), tmp_disk_text, f"{(tmp_disk - own_disk)/uptime:.4f}/s",
+         "Temporary tables written to disk. A larger " + code("tmp_table_size") + " and "
+         + code("max_heap_table_size") + " keeps in memory those that outgrew the limit; "
+         "ones with TEXT or BLOB columns go to disk at any size." + limits],
     ]
     slow_log = [
         [code("slow_query_log"), html.escape(env.var("slow_query_log", "?")),
@@ -2345,7 +2777,7 @@ def render_query_indicators(env: Env, charts_html: str, window: Window,
         '<p class="caveat">The counters above are cumulative since the last restart '
         f'({html.escape(human_uptime(env.num("Uptime")))}). They describe the whole life of the '
         "server, not the present. Only the sampled charts below describe behaviour during the "
-        "collection window.</p>"
+        "collection window." + recent_start_caveat(env, window) + "</p>"
     )
 
     pfs = env.var("performance_schema", "OFF")
@@ -2603,7 +3035,11 @@ def window_activity_note(window: Window, env: Env, charts: list[Chart]) -> str:
     lifetime = ""
     uptime = env.num("Uptime") if env else 0.0
     questions = env.num("Questions") if env else 0.0
-    if uptime > 0 and questions > 0:
+    if start_text(env, window):
+        lifetime = (f" The server started at {html.escape(start_text(env, window))}, so its "
+                    f"lifetime average covers only {html.escape(human_uptime(uptime))} and is no "
+                    "guide to its usual state.")
+    elif uptime > 0 and questions > 0:
         rate = questions / uptime
         if mean < 1.0 and rate < 1.0:
             # Both are idle; a ratio between two near-zero rates means nothing.
@@ -2966,12 +3402,23 @@ def security_findings(env: Env) -> list[tuple[str, str]]:
         findings.append(("CRITICAL" if exposed else "HIGH",
                          f"root is defined for a non-local host ({html.escape(names)}).{reach}"))
 
+    grants = account_grants(env)
     for r in env.table("security_shared_passwords"):
+        accounts = [a for a in r.get("accounts", "").split(",") if a]
+        # One user defined for several hosts (root@localhost and root@'%') keeps
+        # one password: that is how accounts are made, not a reused password.
+        if len({a.rpartition("@")[0] for a in accounts}) <= 1:
+            continue
+        # 'invalid' is MariaDB's placeholder for "no password login", as in
+        # Homebrew's root and OS-user accounts that log in by unix_socket.
+        if all(any("USING 'invalid'" in line
+                   for line in grants.get(tuple(a.rsplit("@", 1)), []))
+               for a in accounts):
+            continue
         findings.append(("MEDIUM",
                          f"{r.get('sharing','?')} accounts share the same password hash: "
                          f"{html.escape(r.get('accounts',''))}."))
 
-    grants = account_grants(env)
     for user, host in empty_password_accounts(env):
         remote = host not in LOCAL_HOSTS
         held = granted_privileges(grants.get((user, host), []))
@@ -2999,9 +3446,26 @@ def security_findings(env: Env) -> list[tuple[str, str]]:
                              "every session's statements and the InnoDB status. Monitoring accounts "
                              "need it; application accounts should not have it."))
             continue
-        findings.append(("MEDIUM",
+        remote = host not in LOCAL_HOSTS
+        lines = grants.get((user, host), [])
+        everything = next((line for line in lines if line.startswith("GRANT ALL PRIVILEGES ON *.* ")), "")
+        where = "from any host" if host in ("%", "") else f"from {html.escape(host)}"
+        if everything:
+            # As much as root, under another name.
+            held = "ALL PRIVILEGES ON *.*" + (" WITH GRANT OPTION" if "WITH GRANT OPTION" in everything else "")
+            findings.append((
+                ("CRITICAL" if exposed else "HIGH") if remote else "MEDIUM",
+                f"Account {code(user + '@' + host)} holds {code(held)} {where}: it can do "
+                "anything root can." + (reach if remote else "")
+                + " That suits a person's administrator account; an application account needs "
+                + "only the data privileges on its own database, such as "
+                + f"{code('SELECT, INSERT, UPDATE, DELETE ON db.*')}."))
+            continue
+        powerful = {"SUPER", "FILE", "CREATE USER", "GRANT OPTION"} & set(privileges)
+        findings.append(("HIGH" if powerful and remote and exposed else "MEDIUM",
                          f"Non-root account {code(user + '@' + host)}"
-                         f" holds administrative privileges: {html.escape(r.get('admin_privileges',''))}."))
+                         f" holds administrative privileges: {html.escape(r.get('admin_privileges',''))}."
+                         + (reach if powerful and remote else "")))
 
     if env.var("require_secure_transport", "OFF").upper() in ("OFF", "0"):
         findings.append(("MEDIUM", f"{code('require_secure_transport')} is OFF — clients may connect unencrypted."))
@@ -3151,6 +3615,10 @@ def unverifiable_features(env: Env) -> dict[str, str]:
             why += (". Newer collectors also list them from the data directory when they run "
                     "on the database server")
         reasons["Triggers"] = why + "."
+    if ("Compressed columns" not in env.queries.get("mariadb_features_in_use", "")
+            and not env.text("mariadb_schema")):
+        reasons["Compressed columns"] = ("This collection did not look for them; newer collectors "
+                                         "do.")
     if not env.checked("mariadb_events") and not (known and global_privilege(grants, "EVENT")):
         reasons["Events"] = ("information_schema.events lists events only to an account with the "
                              "EVENT privilege; this collection did not read mysql.event, which "
@@ -3158,13 +3626,54 @@ def unverifiable_features(env: Env) -> dict[str, str]:
     return reasons
 
 
+def compressed_columns(env: Env) -> list[str]:
+    """schema.table.column for every COMPRESSED column in the collected DDL."""
+    found = []
+    schema = table = ""
+    for line in env.text("mariadb_schema").splitlines():
+        match = re.match(r"^USE `((?:[^`]|``)+)`;", line)
+        if match:
+            schema = match.group(1).replace("``", "`")
+            continue
+        match = re.match(r"^CREATE TABLE `((?:[^`]|``)+)` \(", line)
+        if match:
+            table = match.group(1).replace("``", "`")
+            continue
+        match = re.match(r"^\s+`((?:[^`]|``)+)` .*\bCOMPRESSED\b", line)
+        if match and schema not in SYSTEM_SCHEMAS:
+            found.append(f"{schema}.{table}.{match.group(1).replace('``', '`')}")
+    return found
+
+
+def full_text_columns(env: Env, location: str) -> str:
+    """'schema.table.index (col, col)' for an older collection that listed the index
+    by name only. Its columns are known when the table has one full-text index."""
+    schema, _, rest = location.partition(".")
+    table, _, index = rest.partition(".")
+    rows = [r for r in env.table("mariadb_full_text")
+            if r.get("table_schema") == schema and r.get("table_name") == table
+            and r.get("index_name", index) == index]
+    columns = [r.get("column_name", "") for r in rows]
+    return f"{location} ({', '.join(columns)})" if columns else location
+
+
 def render_features(env: Env) -> str:
     in_use: dict[str, list[str]] = {}
     for row in env.table("mariadb_features_in_use"):
         locations = in_use.setdefault(row.get("feature", ""), [])
+        location = row.get("location", "")
+        if row.get("feature") == "Full-text indexes" and "(" not in location:
+            same_table = [r.get("location", "").rpartition(".")[0] for r in env.table("mariadb_features_in_use")
+                          if r.get("feature") == "Full-text indexes"]
+            if same_table.count(location.rpartition(".")[0]) == 1:
+                location = full_text_columns(env, location)
         # Older collectors listed an index once per column it covers.
-        if row.get("location", "") not in locations:
-            locations.append(row.get("location", ""))
+        if location not in locations:
+            locations.append(location)
+    for location in compressed_columns(env):
+        columns = in_use.setdefault("Compressed columns", [])
+        if location not in columns:
+            columns.append(location)
     for row in env.table("mariadb_trigger_files"):
         if row.get("trigger_schema", "") in SYSTEM_SCHEMAS:
             continue

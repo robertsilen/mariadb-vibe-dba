@@ -66,7 +66,7 @@ judge.
 |---|---|
 | Dataset size vs buffer pool size | The single most useful ratio. A pool larger than the data means most buffer-pool advice is moot |
 | Peak connections vs `max_connections` | 4% used means connection tuning is noise; 90% means it is urgent |
-| Uptime | A server up 3 days has counters that mean little. Say so |
+| Uptime | A server up 3 days has counters that mean little. Say so. When it started just before the metrics window, the overview says when, and its lifetime counters are that window's |
 | Read/write mix | Durability and redo-log findings matter far more on write-heavy systems |
 | Window activity level | A quiet window cannot support a workload conclusion, whatever else you saw |
 | Development vs production | Downgrade practical risk, but say the habit matters — that is how it reaches production |
@@ -118,11 +118,12 @@ that nothing in the report joins together — look across them.
 | **Slow queries caused by a missing index** | High `Select_scan` or `Handler_read_rnd_next` alongside an entry in *Tables with no secondary index* naming a large table, and a statement in the digests or the slow log examining hundreds of thousands of rows per call to return a few |
 | **A long-running or forgotten transaction** | The *InnoDB History List Length* chart climbing steadily and then dropping at once, with *Oldest Open InnoDB Transaction* rising over the same minutes. Lock wait timeouts on rows that transaction holds often come with it |
 | **Temp tables spilling to disk** | `Created_tmp_disk_tables` as a share of `Created_tmp_tables`, cross-checked against `tmp_table_size` and `max_heap_table_size` in Appendix A, and against the statement digests if Performance Schema is on |
-| **Connection storms** | `Threads_connected` climbing in the charts while `Threads_running` stays high, plus `Aborted_connects` in section 4. If `skip_name_resolve` is OFF, slow reverse DNS is a candidate cause |
+| **Connection storms** | `Threads_connected` climbing in the charts while `Threads_running` stays high, plus *Refused at the limit* and `Aborted_connects` in section 4, and the error log's "Too many connections" and "Access denied" counts in section 2, with their first and last times. If `skip_name_resolve` is OFF, slow reverse DNS is a candidate cause |
+| **Deadlocks** | `Innodb_deadlocks` and the *Deadlocks* table in section 3: the statements and accounts in each, grouped, with their times. Two copies of one statement point to rows touched in different orders; a long `INSERT ... SELECT` or `REPLACE ... SELECT` among them points to shared locks on what it reads |
 | **A cache too small for the data** | *InnoDB data on disk* against the buffer pool size, both in section 3, plus the read hit ratio and buffer pool reads in the charts. Use the on-disk size, not information_schema's: full-text and vector indexes are left out of the latter |
 | **Checkpoint pressure** | The *InnoDB Checkpoint Age* chart against its maximum, and the window's peak and busiest-minute redo in section 3. Past 7/8 of the maximum InnoDB flushes as fast as it can; check whether the peak coincides with a write-heavy job or a spike in the IO charts |
 | **Something restarted mid-window** | A counter series breaking into a gap — the report draws these as breaks rather than zeros |
-| **An event the error log explains** | `error_log_tail` timestamps against a spike in the charts |
+| **An event the error log explains** | The *Error log* table in section 2, which counts every kind of message with its first and last time, against a spike in the charts. A start that followed a crash recovery means the server was not shut down cleanly before it |
 
 When a correlation is suggestive but not proven, **say so and ask**. "InnoDB lock
 waits peak every 30 minutes, which lines up with the `backup.sh` entry in cron — is

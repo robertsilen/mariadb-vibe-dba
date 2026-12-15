@@ -123,7 +123,9 @@ the account it ran as and that account's grants, reads triggers from the data di
 (which SQL shows only to an account with `TRIGGER`), and summarises the slow query log by
 statement shape, from `mysql.slow_log` or, on the server, from the file. Only that
 summary leaves the server, with literals replaced by `?`; the log itself does not
-(`vibe_dba/slowlog.py`).
+(`vibe_dba/slowlog.py`). On the server it also counts every kind of message in the error
+log, with the server's starts and crash recoveries (`vibe_dba/errorlog.py`): the tail
+alone can hold nothing but one flood of the same warning.
 
 `collectMetrics` samples over the window: `SHOW GLOBAL STATUS` and
 `information_schema.INNODB_METRICS` every second, `SHOW ENGINE INNODB STATUS` and

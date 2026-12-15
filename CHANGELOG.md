@@ -52,6 +52,38 @@ Gaps found by auditing a load-test server with problems planted on purpose.
   "real work to measure". The note now gives the collector's rate, which still shows
   in the charts.
 
+Gaps found by a 60-minute run on the same server:
+
+- The error log is in section 2. The collector counts every kind of message in the whole
+  log, with names and numbers replaced by `?`, and records the server's starts and crash
+  recoveries. The report shows errors and warnings with their first and last time, and
+  says when the last start followed a crash. A tail of 1,000 lines had held nothing but
+  one connection storm's "Too many connections"; for collections that only have the
+  tail, the report summarises it and says what it may be missing.
+- Section 4 shows connections refused at the limit (`Connection_errors_max_connections`)
+  and when connections peaked, and says so when clients were refused. Counters are no
+  longer scaled to a daily rate on a server up for less than a day: an hour with one
+  connection storm in it became "67292.3/day" aborted connects.
+- Section 3 lists deadlocks: `Innodb_deadlocks`, and each distinct deadlock found in the
+  per-minute InnoDB status, grouped by the statements and accounts involved, with which
+  transaction was rolled back.
+- When the server started shortly before the metrics window, the report says when, and
+  no longer calls the window "typical of the server's usual state" by comparing it with
+  a lifetime that is the window itself.
+- `Created_tmp_disk_tables` leaves out the collector's own `SHOW GLOBAL STATUS`, which
+  writes one temporary table to disk per sample: on the test server, 3,721 of 6,787.
+  The note gives `tmp_table_size` and `max_heap_table_size`, and says that tables with
+  TEXT or BLOB columns go to disk at any size.
+- An account with `ALL PRIVILEGES ON *.*` is rated like a second root: CRITICAL from any
+  host on a server that listens on the network, MEDIUM when local only. It was MEDIUM
+  everywhere, under root@'%' at CRITICAL.
+- Accounts of one user on several hosts sharing a password, and accounts whose password
+  is MariaDB's `'invalid'` placeholder (unix_socket logins), are no longer reported as
+  sharing a password hash.
+- Compressed columns (`COMPRESSED`, 10.3+) are listed among the features in use, from
+  the collector or, for older collections, from the table definitions.
+- Full-text, spatial and vector indexes are listed with their columns.
+
 ## 1.1.0 — 2026-12-06
 
 - The collector runs as two tools of the MariaDB MCP server,
