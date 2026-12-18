@@ -129,7 +129,8 @@ alone can hold nothing but one flood of the same warning.
 
 `collectMetrics` samples over the window: `SHOW GLOBAL STATUS` and
 `information_schema.INNODB_METRICS` every second, `SHOW ENGINE INNODB STATUS` and
-`SHOW FULL PROCESSLIST` every minute, plus `vmstat`, `mpstat`, `iostat -mx` and
+`SHOW FULL PROCESSLIST` every minute, and, when Performance Schema is on, the totals of
+the 100 heaviest statements and the rows read and written per table every minute, plus `vmstat`, `mpstat`, `iostat -mx` and
 `/proc/diskstats` on Linux. Every SQL sample is preceded by a `#TS` timestamp line.
 
 Query results are written in the `mariadb` client's output formats (`-B`, `-N -B`,
@@ -140,7 +141,7 @@ Toolkit is not required: the `pt-summary`, `pt-mysql-summary`,
 
 ## Reports
 
-Create a self-contained HTML report from a collection directory or package:
+Create an HTML report from a collection directory or package:
 
 ```sh
 python3 scripts/mariadb-report.py /tmp/collect -o report.html
@@ -149,6 +150,12 @@ python3 scripts/mariadb-report.py /tmp/collect/host_metrics_2026-06-26_10-00-00.
 
 If no path is provided, the script asks for one. Given a parent directory, it finds
 both collections underneath it.
+
+`--text` also writes the report as plain text, for a terminal or an agent. Each chart
+becomes a table of its lowest, mean, 95th percentile and highest value, with the time of
+the highest. `--max-points` limits how many points each line in a chart is drawn with
+(default 900, 0 for all). Thinning keeps the lowest and highest sample of every stretch,
+and all figures come from every sample.
 
 ## Adding Collectors
 

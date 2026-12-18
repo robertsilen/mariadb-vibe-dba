@@ -27,6 +27,24 @@ SQL_STREAMS = (
      "batch"),
     ("innodb_status.out.gz", 60, "SHOW ENGINE INNODB STATUS", "vertical"),
     ("processlist.out.gz", 60, "SHOW FULL PROCESSLIST", "vertical"),
+    # The process list sees what is running at one instant; these totals count every call.
+    # The text is already free of literals. Empty when Performance Schema is off.
+    ("statements.out.gz", 60,
+     "SELECT digest, schema_name, SUBSTR(digest_text,1,300) AS statement, count_star, "
+     "ROUND(sum_timer_wait/1e9,1) AS total_ms, sum_rows_examined, first_seen, "
+     # The server's clock and time zone may differ from the collector's.
+     "TIMESTAMPDIFF(SECOND, first_seen, NOW()) AS age_s "
+     "FROM performance_schema.events_statements_summary_by_digest "
+     "ORDER BY sum_timer_wait DESC LIMIT 100",
+     "batch"),
+    # Rows read and written per table. Counted where the storage engine is called, so they
+    # include prepared statements, which the digest totals above leave out (MDEV-38103).
+    ("table_io.out.gz", 60,
+     "SELECT object_schema, object_name, count_fetch, count_insert, count_update, count_delete "
+     "FROM performance_schema.table_io_waits_summary_by_table "
+     "WHERE object_schema NOT IN ('mysql', 'performance_schema', 'information_schema', 'sys') "
+     "AND count_star > 0 ORDER BY count_star DESC LIMIT 200",
+     "batch"),
 )
 REPLICATION_STREAM = ("replica_status.out.gz", 1, "SHOW SLAVE STATUS", "plain")
 

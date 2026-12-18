@@ -5,7 +5,7 @@ description: "Health check or audit a running MariaDB server. Use when the user 
 
 # Vibe DBA
 
-*Last updated: 2026-12-06*
+*Last updated: 2026-12-17*
 
 > **Requires:** a real MariaDB server the user can collect from, [MariaDB Shell](https://github.com/mariadb-corporation/mariadb-shell) 26.12.0 or later to run the collector plugin, and Python 3.9+ to generate the report. Assume MariaDB **11.8 LTS** unless the server reports otherwise — the report states the actual version, so use that.
 >
@@ -27,7 +27,7 @@ add correlation, prioritisation and judgement on top of it.
 | Pattern | What to do instead |
 |---|---|
 | Running `SELECT`/`SHOW` against the database yourself — via MCP, a `mariadb` client, or any other connection | **Never query the server directly.** Run the collector: the `vibe_dba` MCP tools when they are offered, otherwise the shell commands below. Direct queries throw away the time series, the reproducibility and the audit trail, and produce a snapshot — the exact failure this tool exists to prevent |
-| Opening the collected files to analyse them | **Read the report, not the collection.** `global_status.out.gz` alone is ~23,000 lines of repeated samples. Generate the report and read that |
+| Opening the collected files to analyse them | **Read the report, not the collection.** `global_status.out.gz` alone is ~23,000 lines of repeated samples. Generate the report and read that: its timeline is built from every sample, and it includes the definitions of the tables it talks about, with their triggers. The exceptions are small lookups the report cannot answer: a setting Appendix A does not list, or which configuration file (`included_*`) sets a value — see [How to write findings](#how-to-write-findings) |
 | Writing findings only into the chat reply | **Findings go in `annotations.json`**, then the report is regenerated. The deliverable is a file the user can print, forward and compare next month |
 | Editing the report HTML to add commentary | Never touch generated HTML. Annotations are a separate input merged at render time |
 | Concluding "the database is healthy" from a short or idle collection window | The report says when a window is too short or quiet. **Never state more confidence than the report supports.** Its measurements are authoritative — never contradict a number |
@@ -155,7 +155,7 @@ provide is normal, not a fallback.
 ### 5. Generate the report
 
 ```sh
-python3 scripts/mariadb-report.py /tmp/collect --text -o report.html
+python3 collector/scripts/mariadb-report.py /tmp/collect --text -o report.html
 ```
 
 One path is enough — the script finds both collections underneath it. It also reads
@@ -166,9 +166,18 @@ own HTML parser. The HTML remains the deliverable for the user.
 
 ### 6. Read the report and write annotations
 
-Read `report.txt` (from `--text` above). Nine sections plus appendices: identity,
-InnoDB, connections, query indicators, schema, security, MariaDB features,
-replication.
+Read `report.txt` (from `--text` above) in full. Nine sections: executive summary,
+identity, InnoDB, connections, query performance, schema, security, MariaDB features and
+replication. Then appendices: the settings used most, the method, statements in full, and
+table definitions.
+
+**For anything that happened during the window, start with *Stretches that stand out* and
+the *Timeline* in section 5.** The first lists when each figure was well above its usual
+level. The second has a row for each step of clock time, with the load, the waits and the
+statements the process list caught running, so you can give every incident a start, an end
+and a likely cause. *Statements caught running*, *Statements over time*, *Tables over time*,
+*Sessions by account* and *Transactions held open* follow, and each chart's table says when its
+maximum was. `references/analysis.md` explains how to read them.
 
 Write your analysis to a JSON file:
 
@@ -191,7 +200,7 @@ Write your analysis to a JSON file:
 | `source` | `ai` (yours) or `human` (a note the user dictates) |
 | `author`, `timestamp` | attribution shown on the block |
 | `title` | optional heading |
-| `body` | plain text; blank lines separate paragraphs. No HTML — it is escaped |
+| `body` | text; blank lines separate paragraphs. Put commands in `` `backticks` `` or a ```` ``` ```` block, and start list lines with `- ` or `1. `. `**bold**` works too. No HTML — it is escaped |
 
 Put the main analysis in `summary`. Attach section-specific observations to their
 own sections.
@@ -199,9 +208,13 @@ own sections.
 ### 7. Regenerate and hand over
 
 ```sh
-python3 scripts/mariadb-report.py /tmp/collect \
-  --annotations annotations.json -o report.html
+python3 collector/scripts/mariadb-report.py /tmp/collect \
+  --annotations annotations.json --text -o report.html
 ```
+
+`--text` again, or `report.txt` stays the version without your analysis. If the user
+wants a PDF to forward, add `--pdf`: it prints the report with a Chrome, Chromium or Edge
+installed on this machine, using the report's own print layout, and says so if none is there.
 
 Tell the user where the file is and summarise briefly. The file is the deliverable;
 your chat reply is not.
@@ -218,8 +231,8 @@ You contribute four things. Everything else in the report is already measured.
 1. **Re-frame around the stated problem.** Lead with the evidence that bears on what
    the user asked. Reordering emphasis is yours to do; changing a number is not.
 2. **Correlate** — across sections and across time. The report cannot do this. Look
-   for a metric spike lining up with a `crontab` entry, an error-log event, a
-   processlist pattern, or another series moving together.
+   for a spike in the timeline lining up with a `crontab` entry, an error-log event,
+   a statement caught running, or another column moving with it.
 3. **Sequence into a plan.** Numbered, dependencies explicit, each step naming the
    action, the command, and the section holding the evidence.
 4. **Say what is good.** Sound durability settings, sane configuration, healthy
@@ -230,7 +243,8 @@ You contribute four things. Everything else in the report is already measured.
 
 - **Name the dominant problem first**, in one sentence, before any list.
 - **State prerequisite chains.** Some fixes make things worse in the wrong order —
-  a larger redo log without a larger buffer pool means more flushing, not less.
+  a larger redo log without a larger buffer pool helps far less than it seems, because
+  a small pool must write changed pages out anyway to make room.
 - **Gate every recommendation on the server's actual version**, which the report
   states. Advice that was right for MySQL 5.5 is often wrong on MariaDB 11.8.
 - **Give the operational cost.** Which changes are dynamic (`SET GLOBAL`) and
@@ -247,9 +261,12 @@ You contribute four things. Everything else in the report is already measured.
   say so in an annotation on that section, with the reason. Silently leaving a
   finding you believe is wrong is worse than arguing with it.
 - **Write for a developer, not a DBA.** The audience runs the application.
-- **Check the variable exists in Appendix A** before recommending a change to it.
-  Much published advice names variables MariaDB has removed — `innodb_buffer_pool_instances`
-  (gone in 10.6), `innodb_file_format`, `innodb_change_buffering` (gone in 11.0).
+- **Check the variable exists on this server** before recommending a change to it.
+  Appendix A lists the most used ones. Look any other up in the collection's
+  `mariadb_variables` file, which holds them all:
+  `grep -rh --include=mariadb_variables '^max_statement_time' /tmp/collect`. Recommend
+  it only if it is in one of the two. Much published advice names variables MariaDB has
+  removed — `innodb_buffer_pool_instances` (gone in 10.6), `innodb_file_format`, `innodb_change_buffering` (gone in 11.0).
 
 ## If the collector cannot be run
 

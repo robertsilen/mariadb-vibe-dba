@@ -20,9 +20,10 @@ history, in December 2026.
 
 ## What you get
 
-A single self-contained HTML file: nine sections plus three appendices, charts drawn
+A single HTML file: nine sections plus four appendices, charts drawn
 as inline SVG, light by default with a dark toggle, and print rules so it exports to
-PDF cleanly.
+PDF cleanly: `--pdf` prints one with a Chrome, Chromium or Edge installed on the machine. The one thing it loads from the network is the MariaDB Foundation logo, from
+GitHub; offline, its name shows instead.
 
 | Section | Contents |
 |---|---|
@@ -30,12 +31,12 @@ PDF cleanly.
 | 2. Server identity | Version, uptime, CPU, RAM, disk |
 | 3. InnoDB | Buffer pool, durability, checkpoint health |
 | 4. Connections and threading | Limits, peaks, aborted connections |
-| 5. Query performance | Counters as rates, sampled charts, slow log, digests |
+| 5. Query performance | Counters as rates, the stretches that stand out, a timeline of the window with the statements caught running, sessions by account, transactions held open, charts, slow log, digests, statements with two speeds |
 | 6. Schema | Sizes, largest tables, missing primary and secondary indexes, auto-increment headroom |
 | 7. Security | Findings ranked CRITICAL to LOW, accounts and grants |
 | 8. MariaDB features | What the server uses, and what it could use and doesn't |
 | 9. Replication | Replica status, binary log |
-| Appendix A, B, C | Raw configuration · Methodology · Credits |
+| Appendix A to D | Raw configuration · Methodology · Statements in full · Table definitions |
 
 Section 8 is the part no generic MySQL tool produces: an inventory of MariaDB
 capabilities — system-versioned tables, sequences, `VECTOR` columns, `INET6`, invisible
@@ -286,7 +287,7 @@ HTML. So the agent contributes structured data rather than markup, regenerating 
 report never loses the notes, and a human can add their own through the same path:
 
 ```sh
-python3 scripts/mariadb-report.py /tmp/collect --annotations notes.json -o report.html
+python3 collector/scripts/mariadb-report.py /tmp/collect --annotations notes.json -o report.html
 ```
 
 ```json

@@ -84,6 +84,155 @@ Gaps found by a 60-minute run on the same server:
   the collector or, for older collections, from the table definitions.
 - Full-text, spatial and vector indexes are listed with their columns.
 
+Gaps found by a blind AI analysis of that run, where the agent had only the skill and the
+collection:
+
+- Section 5 has a timeline: one row per minute for an hour's window, longer steps for
+  longer windows. Each row has statements, sessions running and connected, rows read, disk
+  reads, lock waits, deadlocks, refused connections, checkpoint age, CPU and the oldest
+  transaction. The text report had only lowest, mean and highest values, so nothing in it
+  had a time.
+- The process list is shown. It was collected every minute but never read. The timeline
+  names the statements each sample caught running, and a table lists them by shape, with
+  literals replaced by `?`, the account, and how many sessions ran them at once.
+- Transactions held open for 30 seconds or more are listed with their account, when they
+  started, what they locked and changed, and whether the session was idle.
+- Charts keep their peaks. A long window was drawn from every n-th sample, and the figures
+  in the text report came from those too: the highest buffer pool read rate showed as
+  21.7M/s when it was 60.1M/s. Figures now come from every sample, with the time of the
+  highest, and drawing keeps the lowest and highest sample of every stretch.
+- `SKILL.md` gives the right path to the report script, and writes the text report again
+  with the annotations in it.
+- The agent may recommend a variable that Appendix A does not list, once it has found it
+  in `mariadb_variables`. The old rule took Appendix A for the full list and ruled out
+  variables that exist, such as `max_statement_time`. Appendix A now has the timeouts and
+  says it is a selection.
+
+Gaps found by repeating that test:
+
+- *Stretches that stand out* opens section 5: for each figure, when it was well above its
+  usual level, and by how much. Both tests had missed that traffic doubled in a stretch
+  where a slow statement was running too. The timeline also has `Selects/s`, and the
+  history list when it grew long.
+- *Statements with two speeds* takes the slow log's calls out of Performance Schema's totals.
+  A statement whose plan changed showed a mean of 5.4 s; its calls had taken either 4 ms or
+  9.4 s. The table also tells calls that read more rows from calls that waited.
+- The collector samples Performance Schema's statement totals once a minute, and *Statements
+  over time* shows when each statement ran more often than usual, or took longer. The process
+  list catches only what is running at that instant, so it cannot say what a rise in short
+  statements was. The section says so when the window was too short to judge, or when
+  nothing stood out, so that an empty space does not read as "not collected". Tried on
+  MariaDB 11.8 and 12.2.
+- *Sessions by account* shows who held the connections, idle sessions included.
+- The slow log and digest tables give the first and last time of each statement, and the
+  number it has in the timeline.
+- Appendix C has the statements that the tables cut short, in full where the process list
+  caught them. Appendix D has the definitions of the tables that a statement or a finding
+  names, so that advice on an index or a column can be exact.
+- Annotations may use `` `code` ``, `**bold**`, list lines and code blocks. Single line
+  breaks are kept. They were run together, and a command looked like the text around it.
+- The logo shows again. Its files had been renamed upstream, so every report had a broken
+  image. The link is now pinned to a commit.
+- The report generator has tests: `python3 -m unittest discover collector/tests`.
+- `references/analysis.md` asks for a cause for every stretch that stands out, and for one
+  line that names the smaller findings left for later.
+
+Found by a code review of that work, with input from other servers' output formats:
+
+- Literal values no longer leak into the report through a comment or a quoted name. An
+  apostrophe in `/* don't cache */` or in `` `customer's` `` made the next string a name
+  and the name a string. Comments are left out, as in Performance Schema's digests, and
+  a multi-row `INSERT` is one statement whatever its number of rows.
+- A statement cut short is matched to a longer one only if it was cut at a length the
+  collector cuts to. Before, any statement of 80 characters or more matched every longer
+  one it began, so a query took another's slow log entries.
+- *Statements with two speeds* skips a statement whose totals were emptied after the slow
+  log began, and a log that keeps only one slow call in N. Slow calls that read 2 to 10
+  times the rows are no longer said to have read "no more". The lead names what the log
+  records when it is more than calls over `long_query_time`.
+- *Transactions held open* takes the account from the process list. InnoDB prints host,
+  address and user, any of which may be missing, and a TCP session showed as `127.0.0.1`.
+- A stall now shows in *Stretches that stand out*: sessions and other gauges are judged on
+  every step, not only on those with traffic.
+- A gap in the samples is spread over the rows it covers instead of piled into the last.
+  A sample cut short before `Uptime` no longer reads as a restart, and a compressed file
+  cut short gives what it holds instead of stopping the report.
+- First and last times keep their dates unless both fall on the window's day: one end
+  on another day read as a few hours.
+- Process list samples that failed, such as "Too many connections", no longer count as
+  samples with nothing running. Replica worker threads are not an account.
+- "other ×N" in the timeline is the most at once in one sample, not a sum of peaks from
+  different samples.
+- The collector's own statements are recognised as MariaDB 12 writes them.
+- CPU in the timeline says its times are approximate where the tool printed none.
+- One-line ```` ``` ```` code and bold around `code` work in annotations.
+- Appendix C names each statement, lists every one the tables cut, and no longer merges
+  a statement into a longer one it begins. Appendix D prefers the table a statement names
+  with its schema, and handles names that need quoting.
+- A process list that showed only the collector's own session says the account may lack
+  `PROCESS`, instead of that nothing ran. A replica thread's `Time`, which can be its lag,
+  no longer counts as a statement's longest run.
+- A chart thinned to fit keeps the break at a restart instead of drawing across it.
+- When the collector could not sample something, such as `vmstat` missing on the host,
+  the report says what failed and which charts that leaves out. The charts were simply
+  missing, which read like a quiet server.
+- Unencrypted connections allowed (`require_secure_transport = OFF`) is LOW, not MEDIUM, on a
+  server that listens on the loopback address only: the traffic never leaves the machine.
+- `--pdf` prints the report to a PDF with a Chrome, Chromium or Edge on the machine. The
+  print layout lets long notes and tables run across pages, so a note that did not fit no
+  longer left half a page empty: the test report went from 70 pages to 29.
+- Following transactions and building Appendix C no longer grow with the square of their
+  input.
+
+Found by a third blind test, on a new lab hour with the incidents at times nobody knew:
+
+- A Performance Schema maximum of 18,446,744 s is shown as "–" with a note. It is 2^64
+  picoseconds, a timer that wrapped for one call, not a duration, and the agents had to
+  argue with a number the report presented as real.
+- *Statements with two speeds* no longer shows the quick calls at 0.00 ms when the slow
+  log's total is a little above Performance Schema's. It says they were each under
+  `long_query_time`, which is all that is known.
+- A cron job's statement that ran fewer times than the job was due, between its first and
+  last call, is called out: in the test, the midnight run was refused in a connection
+  storm, and no report line said so.
+- Appendix D shows each table's triggers with its definition. Advice to widen a column
+  that a trigger copies needs the trigger, and it was only in the raw schema dump.
+- Section 2 shows the free space on the filesystem that holds the data directory.
+- A peak of one connection above `max_connections` is explained: the slot kept for an
+  account with CONNECTION ADMIN, which an application account with ALL PRIVILEGES can take.
+- Refused and aborted connections in the error log keep their account, so they group by
+  account. Grouped with the account as `?`, one example made all of them look like one
+  user's.
+- *Tables with no secondary index* says whether the statements that name each table used
+  an index. A table only ever read by its key is not a finding.
+- *Largest tables* marks with a dash what information_schema did not list, and says why.
+- The text report drops the theme toggle and blank lines, and puts a separator between
+  "AI ANALYSIS" and the author.
+- Annotations may use `*italics*`, as the skill itself names report sections.
+- `references/analysis.md`: say early when the data contradicts the interview (a restart
+  or a rebuild nobody mentioned); write one line per event, not per stretch; a `SET
+  GLOBAL` reaches only new connections, so a pool must be recycled; raising the buffer
+  pool may go with the first query fix when all the data fits; a larger redo log with a
+  small pool helps less, rather than flushing more.
+- *Statements over time* says why it is empty: a collection from an older collector, or
+  Performance Schema's totals came back empty.
+- *Statements with two speeds* says that a statement whose calls were nearly all slow has
+  one speed, and is not listed.
+- The text report leaves out the charts' colour keys, which ran series names together.
+- A stretch within one day names its date once, and tables keep a date and time on one line
+  in print.
+- When many statements ran as prepared statements (`Com_stmt_execute`), *Statements by total
+  time* and *Statements over time* say that Performance Schema did not count them
+  (MDEV-38103). Tried on MariaDB 11.8.10: a prepared UPDATE added nothing to the digest table,
+  the same UPDATE as text did; MariaDB Connector/Python prepares INSERT, UPDATE and DELETE
+  but not SELECT. In the lab 59% of all statements were prepared, among them every edit and
+  every view-counter update, which is why no agent could name the bot's or the viral
+  article's statements.
+- The collector samples Performance Schema's table I/O totals once a minute
+  (`table_io.out.gz`), and the report's new *Tables over time* lists when a table had far
+  more rows read, inserted, updated or deleted than usual. They are counted where the storage
+  engine is called, so prepared statements are in them.
+
 ## 1.1.0 — 2026-12-06
 
 - The collector runs as two tools of the MariaDB MCP server,

@@ -67,9 +67,15 @@ def parse_line(line):
     return " ".join(match.group("time").split()), severity, match.group("message").strip()
 
 
+# Who was refused or cut off is what a reader wants from these messages, so the account
+# stays in the kind and only the host is replaced: one group per account.
+_ACCOUNT = re.compile(r"(user:? )'([^'\\]*)'(@'[^']*')?")
+
+
 def kind(message):
     """A message with its names and numbers replaced, so repeats of it group together."""
-    text = _QUOTED.sub("?", message)
+    text = _ACCOUNT.sub(lambda m: f"{m.group(1)}{m.group(2) or '(none)'}" + ("@?" if m.group(3) else ""), message)
+    text = _QUOTED.sub("?", text)
     text = _HEX.sub("?", text)
     text = _NUMBER.sub("?", text)
     return re.sub(r"\s+", " ", text).strip()[:KIND_CHARS]

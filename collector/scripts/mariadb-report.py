@@ -23,18 +23,22 @@ Every sampled stream is anchored to real wall-clock time:
 from __future__ import annotations
 
 import argparse
+import bisect
 import gzip
 import html
 import math
 import re
 import shutil
+import statistics
+import subprocess
 import sys
 import tarfile
 import tempfile
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, NamedTuple
 
 
 # Number of series colours defined per theme in CSS as --series-1 .. --series-N.
@@ -47,10 +51,13 @@ TS_FORMATS = ("%Y-%m-%d_%H-%M-%S", "%Y-%m-%d %H:%M:%S", "%y%m%d %H:%M:%S")
 # MariaDB Foundation logo. Two variants: the standard one for the light theme and
 # the inverted one (white wordmark) for dark, swapped by CSS. Loaded from the web
 # so no binary asset is carried in this repository; the alt text keeps the header
-# readable when the report is opened offline.
-LOGO_BASE = "https://raw.githubusercontent.com/MariaDB/.github/main/assets/logos/png"
-LOGO_URL_LIGHT = f"{LOGO_BASE}/mariadb_org_rgb_h.png"
-LOGO_URL_DARK = f"{LOGO_BASE}/mariadb_org_inv_rgb_h.png"
+# readable when the report is opened offline. Pinned to a commit: the files on the
+# main branch have been renamed before, which broke the logo in every report.
+# Upstream names them by the colour of the wordmark, not of the background.
+LOGO_BASE = ("https://raw.githubusercontent.com/MariaDB/.github/"
+             "bff560a3950dc655465405b9725c3de9dbd5b7cb/assets/logos/png")
+LOGO_URL_LIGHT = f"{LOGO_BASE}/mariaDBFoundationLogotype_dark_transparent.png"
+LOGO_URL_DARK = f"{LOGO_BASE}/mariaDBFoundationLogotype_light_transparent.png"
 LOGO_ALT = "MariaDB Foundation"
 
 REPORT_TITLE = "MariaDB Foundation AI DBA Server Inventory"
@@ -94,13 +101,15 @@ class Chart:
     time_source: str = TIME_NONE
     kind: str = "line"
     description: str = ""
+    # Per series, from every sample. Set before the chart is thinned for drawing.
+    stats: dict[str, dict] = field(default_factory=dict)
 
 
 @dataclass
 class RedoPressure:
     """How full the redo log got during the window, from the 1-second status samples.
 
-    Read from the raw samples, not a chart: downsampling a chart can drop the peak."""
+    Read from the raw samples: a thinned chart does not have the exact time of a peak."""
 
     peak_age: float
     max_age: float
@@ -130,6 +139,91 @@ class Deadlock:
     rolled_back: int = 0
 
 
+class Session(NamedTuple):
+    """One row of a SHOW FULL PROCESSLIST sample. A tuple, since a long window over a
+    server with thousands of sessions holds millions of them."""
+    thread: str = ""
+    user: str = ""
+    host: str = ""
+    command: str = ""
+    seconds: float = 0.0
+    state: str = ""
+    statement: str = ""
+
+    @property
+    def running(self) -> bool:
+        return bool(self.statement) and self.command not in ("Sleep", "Daemon")
+
+
+@dataclass
+class OpenTransaction:
+    """A transaction followed through the InnoDB status samples."""
+    thread: str
+    account: str
+    started: datetime
+    last_seen: datetime
+    samples: int = 0
+    row_locks: int = 0
+    undo_entries: int = 0
+    # What its session was doing in the process list samples: "idle" or a statement.
+    doing: dict[str, int] = field(default_factory=dict)
+    # Whether a process list sample was taken close enough in time to look for it.
+    looked: bool = False
+
+    @property
+    def seconds(self) -> float:
+        return (self.last_seen - self.started).total_seconds()
+
+
+@dataclass
+class StatementSighting:
+    """A statement shape caught running in the process list samples."""
+    accounts: set[str] = field(default_factory=set)
+    samples: int = 0
+    sessions: int = 0
+    most_at_once: int = 0
+    longest: float = 0.0
+    first: datetime | None = None
+    last: datetime | None = None
+
+
+@dataclass
+class TimelineRow:
+    seconds: float = 0.0  # sampled time the counter increases cover
+    counters: dict[str, float] = field(default_factory=dict)
+    gauges: dict[str, list[float]] = field(default_factory=dict)
+    running: dict[str, int] = field(default_factory=dict)
+    waiting: dict[str, int] = field(default_factory=dict)
+    # Each process list sample's sessions per statement, for the ones not named.
+    running_samples: list[dict[str, int]] = field(default_factory=list)
+    restarted: bool = False
+    # No status sample fell in this row: its counts are a gap's, spread evenly.
+    spread: bool = False
+
+
+@dataclass
+class Timeline:
+    """What happened when: the window cut into equal steps of clock time."""
+    step: int
+    rows: dict[datetime, TimelineRow] = field(default_factory=dict)
+    exact: bool = True
+    cpu_exact: bool = True
+    statements: dict[str, StatementSighting] = field(default_factory=dict)
+    process_samples: int = 0
+    # Sessions other than the collector's own, in all samples together.
+    sessions_seen: int = 0
+    open_transactions: list[OpenTransaction] = field(default_factory=list)
+    transaction_samples: int = 0
+    # What each statement did per step, when the collector sampled it.
+    loads: list[StatementLoad] = field(default_factory=list)
+    # "missing" when the collection has no statement samples, "empty" when it has the file
+    # but no rows, so the report can say why there is no Statements over time.
+    loads_state: str = ""
+    tables: list["TableLoad"] = field(default_factory=list)
+    # Per account, each process list sample's (time, sessions, idle sessions).
+    accounts: dict[str, list[tuple[datetime, int, int]]] = field(default_factory=dict)
+
+
 @dataclass
 class Window:
     start: datetime | None = None
@@ -144,6 +238,10 @@ class Window:
     # Distinct deadlocks seen in the InnoDB status samples, and how many samples.
     deadlocks: list[Deadlock] = field(default_factory=list)
     innodb_status_samples: int = 0
+    # Set by build_charts from the status, CPU, process list and InnoDB samples.
+    timeline: Timeline | None = None
+    # What the collector could not sample, one line per failure, as it logged them.
+    collector_errors: list[str] = field(default_factory=list)
 
     @property
     def duration_s(self) -> float | None:
@@ -152,15 +250,47 @@ class Window:
         return None
 
 
+# Where a Chrome-like browser that can print headless usually is.
+BROWSERS = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+)
+
+
+def print_pdf(html_path: Path, pdf_path: Path) -> str:
+    """Print the report with a headless browser, so the page's own print layout is used.
+    Returns what went wrong, or "" when it worked."""
+    browser = next((b for b in BROWSERS if Path(b).exists() or shutil.which(b)), None)
+    if browser is None:
+        return ("No Chrome, Chromium or Edge found to print with. Open the HTML in a browser and "
+                "print it to PDF: the report has a print layout.")
+    with tempfile.TemporaryDirectory(prefix="mariadb-report-pdf-") as profile:
+        try:
+            subprocess.run(
+                [browser, "--headless=new", "--disable-gpu", f"--user-data-dir={profile}",
+                 "--no-pdf-header-footer", f"--print-to-pdf={pdf_path.resolve()}",
+                 html_path.resolve().as_uri()],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180, check=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            return f"Printing to PDF with {browser} failed: {error}"
+    return "" if pdf_path.exists() else f"Printing to PDF with {browser} wrote nothing."
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Create a dark HTML graph report from Vibe DBA collector data."
+        description="Create an HTML report, with charts, from Vibe DBA collector data.")
+    parser.add_argument(
+        "--pdf", action="store_true",
+        help="also print it to a PDF next to the HTML, with a Chrome or Chromium installed here"
     )
     parser.add_argument(
         "paths", nargs="*",
         help="collection directories or .tar/.tgz packages (environment and/or metrics)")
     parser.add_argument("-o", "--out", help="output HTML file")
-    parser.add_argument("--max-points", type=int, default=900, help="max points per series")
+    parser.add_argument("--max-points", type=int, default=900, help="max points drawn per line; figures always use every sample")
     parser.add_argument(
         "--text", action="store_true",
         help="also write a plain-text version of the report next to the HTML")
@@ -210,6 +340,10 @@ def main() -> int:
                 html_to_text(output.read_text(encoding="utf-8"), charts),
                 encoding="utf-8")
             print(f"Wrote {text_path}")
+        if args.pdf:
+            pdf_path = output.with_suffix(".pdf")
+            problem = print_pdf(output, pdf_path)
+            print(problem or f"Wrote {pdf_path}", file=sys.stderr if problem else sys.stdout)
         if env_dir is None:
             print("No environment data found; the static sections were skipped.", file=sys.stderr)
         if metrics_dir is None:
@@ -274,6 +408,10 @@ def read_window(metrics_dir: Path) -> Window:
     if stop and stop.exists():
         window.stop = parse_timestamp(stop.read_text(errors="replace"))
     window.collector_statements, window.collector_streams = count_collector_statements(metrics_dir)
+    errors = find_metric(metrics_dir, "collector-errors.log")
+    if errors and errors.exists():
+        window.collector_errors = [line.strip() for line in
+                                   errors.read_text(errors="replace").splitlines() if line.strip()]
     status = find_metric(metrics_dir, "innodb_status.out.gz", "innodb_status.out")
     samples = []
     current: list[str] = []
@@ -298,6 +436,7 @@ COLLECTOR_SQL_STREAMS = (
     "innodb_metrics.out",
     "innodb_status.out",
     "processlist.out",
+    "statements.out",
     "replica_status.out",
 )
 
@@ -417,12 +556,32 @@ def build_charts(metrics_dir: Path, window: Window, max_points: int) -> list[Cha
         charts.insert(after, chart_from_samples(
             "Oldest Open InnoDB Transaction", "seconds", transactions, ["oldest_active_s"]))
 
+    window.timeline = build_timeline(
+        status, mpstat or vmstat, transactions,
+        parse_processlist(find_metric(metrics_dir, "processlist.out.gz", "processlist.out")),
+        parse_open_transactions(
+            find_metric(metrics_dir, "innodb_status.out.gz", "innodb_status.out")))
+    if window.timeline:
+        sampled = find_metric(metrics_dir, "statements.out.gz", "statements.out")
+        window.timeline.loads = statement_loads(
+            parse_statement_samples(sampled), max(60, window.timeline.step))
+        window.timeline.tables = table_loads(parse_table_samples(
+            find_metric(metrics_dir, "table_io.out.gz", "table_io.out")), max(60, window.timeline.step))
+        if not (sampled and sampled.exists()):
+            window.timeline.loads_state = "missing"
+        elif not window.timeline.loads:
+            window.timeline.loads_state = "empty"
+
     diskstats = parse_diskstats(
         find_metric(metrics_dir, "diskstats.out.gz", "diskstats.out"), window
     )
     charts.extend(diskstats_charts(diskstats))
 
-    return [downsample_chart(chart, max_points) for chart in charts if useful(chart)]
+    charts = [chart for chart in charts if useful(chart)]
+    for chart in charts:
+        chart.stats = {name: stats for name, values in chart.series.items()
+                       if (stats := series_stats(values, chart.times)) is not None}
+    return [downsample_chart(chart, max_points) for chart in charts]
 
 
 def find_metric(root: Path, *names: str) -> Path | None:
@@ -441,8 +600,19 @@ def open_text(path: Path | None) -> Iterable[str]:
     if path is None or not path.exists():
         return []
     if path.suffix == ".gz":
-        return (line.decode("utf-8", "replace") for line in gzip.open(path, "rb"))
+        return gzip_lines(path)
     return path.open("r", encoding="utf-8", errors="replace")
+
+
+def gzip_lines(path: Path) -> Iterable[str]:
+    """The lines of a compressed file. One cut short, as when the collector was killed,
+    gives what it holds up to the cut."""
+    try:
+        with gzip.open(path, "rb") as f:
+            for line in f:
+                yield line.decode("utf-8", "replace")
+    except (EOFError, OSError, zlib.error):
+        print(f"warning: {path.name} ends early; using what it holds", file=sys.stderr)
 
 
 def parse_vmstat(path: Path | None, window: Window) -> Samples:
@@ -815,7 +985,19 @@ def innodb_metric_charts(samples: Samples) -> list[Chart]:
 _DEADLOCK_SECTION_END = re.compile(
     r"^(TRANSACTIONS|FILE I/O|INSERT BUFFER AND ADAPTIVE HASH INDEX|LOG|BUFFER POOL AND MEMORY|"
     r"ROW OPERATIONS|END OF INNODB MONITOR OUTPUT)$")
-_DEADLOCK_THREAD = re.compile(r"^MariaDB thread id \d+, OS thread handle \d+, query id \d+ (\S+) (\S+)")
+_DEADLOCK_THREAD = re.compile(r"^MariaDB thread id \d+, OS thread handle \d+, query id \d+ (.*)$")
+_IP_ADDRESS = re.compile(r"^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F]*:[0-9a-fA-F:.]*)$")
+
+
+def thread_account(words: list[str]) -> tuple[str, str]:
+    """(host, user) from the words InnoDB prints after "query id N": the host name, its
+    address when the name was looked up, the user, then the state, any of which may be
+    missing. A guess where it is ambiguous: the process list says it better."""
+    if words[:2] == ["system", "user"]:
+        return "", "system user"
+    if len(words) >= 3 and _IP_ADDRESS.match(words[1]):
+        return words[0], words[2]
+    return (words[0], words[1]) if len(words) >= 2 else ("", "")
 _RECORD_LOCK = re.compile(
     r"^RECORD LOCKS .*? index (\S+) of table (\S+)(?: /\* Partition (\S+) \*/)? trx id \S+ (.*)$")
 _TABLE_LOCK = re.compile(r"^TABLE LOCK table (\S+) trx id \S+ (.*)$")
@@ -864,7 +1046,7 @@ def parse_deadlock(status: str) -> Deadlock | None:
         if state == "header":
             match = _DEADLOCK_THREAD.match(line)
             if match:
-                host, user = match.groups()
+                host, user = thread_account(match.group(1).split())
                 tx.account = f"{user}@{host}"
                 state = "statement"
             continue
@@ -896,17 +1078,535 @@ def merge_deadlocks(found: Iterable[Deadlock | None]) -> list[Deadlock]:
     return sorted(seen.values(), key=lambda d: d.time or datetime.min)
 
 
-_SQL_STRING = re.compile(r"'(?:[^'\\]|\\.|'')*'?|\"(?:[^\"\\]|\\.)*\"?", re.S)
-_SQL_NUMBER = re.compile(r"(?<![\w`$.])(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b")
+# Read left to right, so a quote inside a comment or a name does not start a string.
+# Comments go, as in Performance Schema's digests: they often carry request ids or
+# user data. Optimizer hints and version comments (/*+ and /*!) hold SQL and stay.
+_SQL_TOKEN = re.compile(
+    r"(?P<comment>/\*(?![!+]).*?(?:\*/|$)|--[ \t][^\n]*|#[^\n]*)"
+    r"|(?P<name>`(?:[^`]|``)*`?)"
+    r"|(?P<value>'(?:[^'\\]|\\.|'')*'?|\"(?:[^\"\\]|\\.)*\""
+    r"?|(?<![\w$.])(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?(?:e[-+]?\d+)?)\b)", re.S | re.I)
 
 
 def literal_free(sql: str) -> str:
-    """A statement with its literal values replaced by ?, so repeats group together.
-    InnoDB prints statements cut short, so a string may have no closing quote."""
-    text = _SQL_STRING.sub("?", sql)
-    text = _SQL_NUMBER.sub("?", text)
+    """A statement with its literal values replaced by ? and its comments left out, so
+    repeats group together. InnoDB prints statements cut short, so a string may have no
+    closing quote."""
+    text = _SQL_TOKEN.sub(
+        lambda m: " " if m.group("comment") else m.group("name") or "?", sql)
     text = re.sub(r"\(\s*\?(?:\s*,\s*\?)+\s*\)", "(?+)", text)
+    # Any number of rows is one statement, as in Performance Schema.
+    text = re.sub(r"\((\?\+?)\)(?:\s*,\s*\(\?\+?\))+", r"(\1) /* , ... */", text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+_PROCESS_ROW = re.compile(r"^\*+ \d+\. row \*+$")
+_PROCESS_FIELD = re.compile(r"^ *(Id|User|Host|db|Command|Time|State|Info|Progress): ?(.*)$")
+
+
+def parse_processlist(path: Path | None) -> list[tuple[datetime, list[Session]]]:
+    shapes: dict[str, str] = {}
+
+    def shape(statement: str) -> str:
+        found = shapes.get(statement)
+        if found is None:
+            found = shapes[statement] = sys.intern(literal_free(statement))
+        return found
+
+    """The SHOW FULL PROCESSLIST samples, without the collector's own statement.
+
+    A statement may span lines, so only the Progress line ends it."""
+    samples: list[tuple[datetime, list[Session]]] = []
+    fields: dict[str, str] = {}
+    info: list[str] = []
+    in_statement = False
+    # A sample that holds no row failed, for example with "Too many connections": a good
+    # one always holds the collector's own session.
+    answered: set[int] = set()
+
+    def finish() -> None:
+        if info:
+            fields["Info"] = "\n".join(info)
+            info.clear()
+        if fields and samples:
+            answered.add(len(samples) - 1)
+            statement = fields.get("Info", "").strip()
+            if not is_collector_sample(statement):
+                # The same few names and statements repeat in every sample: keep one copy.
+                samples[-1][1].append(Session(
+                    thread=fields.get("Id", ""), user=sys.intern(fields.get("User", "")),
+                    host=sys.intern(fields.get("Host", "")),
+                    command=sys.intern(fields.get("Command", "")),
+                    seconds=number(fields.get("Time")),
+                    state=sys.intern(fields.get("State", "").strip()),
+                    statement="" if statement == "NULL" else shape(statement)))
+        fields.clear()
+
+    skip = True
+    for line in open_text(path):
+        if line.startswith("#TS"):
+            finish()
+            in_statement = False
+            moment = parse_timestamp(line[3:])
+            skip = moment is None
+            if moment is not None:
+                samples.append((moment, []))
+            continue
+        if skip:
+            continue
+        text = line.rstrip("\n")
+        if _PROCESS_ROW.match(text):
+            finish()
+            in_statement = False
+            continue
+        match = _PROCESS_FIELD.match(text)
+        if in_statement and not (match and match.group(1) == "Progress"):
+            info.append(text)
+        elif match:
+            if match.group(1) == "Info":
+                info.append(match.group(2))
+            else:
+                fields[match.group(1)] = match.group(2)
+            in_statement = match.group(1) == "Info"
+    finish()
+    return [sample for i, sample in enumerate(samples) if i in answered]
+
+
+_ACTIVE_TRANSACTION = re.compile(r"^---TRANSACTION .*?, ACTIVE (?:\(PREPARED\) )?(\d+) sec")
+
+# A transaction open this long is worth naming. Most take milliseconds, and one
+# caught in two samples in a row has been open for at least a minute.
+OPEN_TRANSACTION_S = 30
+
+
+def parse_open_transactions(
+        path: Path | None) -> list[tuple[datetime, list[tuple[str, str, float, int, int]]]]:
+    """Per SHOW ENGINE INNODB STATUS sample, each transaction open for a while:
+    (thread id, account, seconds, row locks, undo log entries)."""
+    samples: list[tuple[datetime, list[tuple[str, str, float, int, int]]]] = []
+    age: float | None = None
+    locks = undo = 0
+    for line in open_text(path):
+        if line.startswith("#TS"):
+            age = None
+            moment = parse_timestamp(line[3:])
+            if moment is not None:
+                samples.append((moment, []))
+            continue
+        if not samples:
+            continue
+        if line.startswith("---TRANSACTION"):
+            match = _ACTIVE_TRANSACTION.match(line)
+            age = float(match.group(1)) if match else None
+            locks = undo = 0
+            continue
+        if age is None or age < OPEN_TRANSACTION_S:
+            continue
+        if "lock struct(s)" in line:
+            found = re.search(r"(\d+) row lock\(s\)", line)
+            locks = int(found.group(1)) if found else 0
+            found = re.search(r"undo log entries (\d+)", line)
+            undo = int(found.group(1)) if found else 0
+        match = re.match(r"^MariaDB thread id (\d+), .*?query id \d+ ?(.*)$", line)
+        if match:
+            samples[-1][1].append((match.group(1), thread_account(match.group(2).split())[1],
+                                   age, locks, undo))
+            age = None
+    return samples
+
+
+# Counter columns of the timeline: key, the status counters added up, and whether
+# the cell is a rate per second or a count for the whole step.
+TIMELINE_COUNTERS = (
+    ("statements", ("Questions",), "rate"),
+    ("selects", ("Com_select",), "rate"),
+    ("writes", ("Com_insert", "Com_insert_select", "Com_update", "Com_update_multi", "Com_delete",
+                "Com_delete_multi", "Com_replace", "Com_replace_select", "Com_load"), "rate"),
+    ("slow", ("Slow_queries",), "count"),
+    ("index_rows", ("Handler_read_key", "Handler_read_next", "Handler_read_prev",
+                    "Handler_read_first", "Handler_read_last"), "rate"),
+    ("scan_rows", ("Handler_read_rnd_next",), "rate"),
+    ("disk_reads", ("Innodb_buffer_pool_reads",), "rate"),
+    ("lock_waits", ("Innodb_row_lock_waits",), "count"),
+    ("deadlocks", ("Innodb_deadlocks",), "count"),
+    ("refused", ("Connection_errors_max_connections",), "count"),
+    ("aborted", ("Aborted_connects",), "count"),
+    # Not columns: these feed only the list of stretches that stand out.
+    ("connects", ("Connections",), "count"),
+    ("redo", ("Innodb_os_log_written",), "rate"),
+    ("lock_time", ("Innodb_row_lock_time",), "count"),
+    ("tmp_disk", ("Created_tmp_disk_tables",), "count"),
+)
+
+TIMELINE_STEPS = (10, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400)
+
+
+@dataclass
+class StatementLoad:
+    """One statement's calls and time per minute, for each timeline step in which it was
+    sampled. A step missing is one where nobody knows."""
+    statement: str
+    calls: dict[datetime, float] = field(default_factory=dict)
+    ms: dict[datetime, float] = field(default_factory=dict)
+    minutes: dict[datetime, float] = field(default_factory=dict)
+    # The step its first call fell in, when that was inside the window.
+    born: datetime | None = None
+
+
+@dataclass
+class StatementTotals:
+    """One row of a Performance Schema digest sample: totals since the server started."""
+    statement: str
+    calls: float
+    ms: float
+    # Seconds since its first call, by the server's clock, which may not be the collector's.
+    age: float | None
+
+
+def parse_statement_samples(
+        path: Path | None) -> list[tuple[datetime, dict[str, StatementTotals]]]:
+    """Per sample of Performance Schema's statement totals, the totals by digest."""
+    samples: list[tuple[datetime, dict[str, StatementTotals]]] = []
+    header: list[str] | None = None
+    for line in open_text(path):
+        if line.startswith("#TS"):
+            moment = parse_timestamp(line[3:])
+            header = None
+            if moment is not None:
+                samples.append((moment, {}))
+            continue
+        cells = line.rstrip("\n").split("\t")
+        if header is None:
+            header = cells if "digest" in cells else None
+            continue
+        if not samples or len(cells) != len(header):
+            continue
+        r = dict(zip(header, cells))
+        age = r.get("age_s", "")
+        samples[-1][1][f"{r.get('schema_name', '')} {r['digest']}"] = StatementTotals(
+            r.get("statement", ""), number(r.get("count_star")), number(r.get("total_ms")),
+            number(age) if re.fullmatch(r"\d+(?:\.\d+)?", age) else None)
+    return samples
+
+
+def statement_loads(samples: list[tuple[datetime, dict[str, StatementTotals]]],
+                    step: int) -> list[StatementLoad]:
+    """What each statement did between one sample and the next, filed under the step the
+    middle of that time fell in. The ones that took the most time first."""
+    loads: dict[str, StatementLoad] = {}
+    covered: dict[datetime, float] = {}
+    for (before, earlier), (moment, now) in zip(samples, samples[1:]):
+        seconds = (moment - before).total_seconds()
+        if seconds <= 0 or not earlier or not now:
+            continue
+        middle = before + timedelta_seconds(seconds / 2)
+        midnight = middle.replace(hour=0, minute=0, second=0, microsecond=0)
+        at = midnight + timedelta_seconds((middle - midnight).total_seconds() // step * step)
+        covered[at] = covered.get(at, 0.0) + seconds / 60
+        for key, total in now.items():
+            base = earlier.get(key)
+            new = base is None
+            if new:
+                # Only the heaviest statements are sampled. One that just entered the list
+                # may have been running for days: its total is this interval's only if its
+                # first call came after the last sample.
+                if total.age is None or total.age > seconds + 1:
+                    continue
+                base = StatementTotals(total.statement, 0.0, 0.0, None)
+            if total.calls < base.calls or total.ms < base.ms or is_collector_sample(total.statement):
+                continue  # the totals were reset
+            load = loads.setdefault(key, StatementLoad(total.statement))
+            if new and load.born is None:
+                load.born = at
+            load.calls[at] = load.calls.get(at, 0.0) + total.calls - base.calls
+            load.ms[at] = load.ms.get(at, 0.0) + total.ms - base.ms
+            load.minutes[at] = load.minutes.get(at, 0.0) + seconds / 60
+    for load in loads.values():
+        if load.born is not None:
+            # Before its first call it ran zero times: that is known, not missing.
+            for at, length in covered.items():
+                if at < load.born:
+                    load.calls[at], load.ms[at], load.minutes[at] = 0.0, 0.0, length
+        for at, length in load.minutes.items():
+            load.calls[at] /= length
+            load.ms[at] /= length
+    return sorted(loads.values(), key=lambda q: -sum(q.ms.values()))
+
+
+TABLE_OPS = (("count_fetch", "read"), ("count_insert", "inserted"),
+             ("count_update", "updated"), ("count_delete", "deleted"))
+TABLE_SAMPLE_ROWS = 200  # the collector's LIMIT
+
+
+@dataclass
+class TableLoad:
+    """Rows read and written in one table per minute, for each timeline step in which it
+    was sampled."""
+    table: str
+    rows: dict[str, dict[datetime, float]] = field(default_factory=dict)
+
+
+def parse_table_samples(path: Path | None) -> list[tuple[datetime, dict[str, list[float]]]]:
+    """Per sample of Performance Schema's table I/O totals, the four counts by table."""
+    samples: list[tuple[datetime, dict[str, list[float]]]] = []
+    header: list[str] | None = None
+    for line in open_text(path):
+        if line.startswith("#TS"):
+            moment = parse_timestamp(line[3:])
+            header = None
+            if moment is not None:
+                samples.append((moment, {}))
+            continue
+        cells = line.rstrip("\n").split("\t")
+        if header is None:
+            header = cells if "object_name" in cells else None
+            continue
+        if not samples or len(cells) != len(header):
+            continue
+        r = dict(zip(header, cells))
+        samples[-1][1][f"{r.get('object_schema', '')}.{r.get('object_name', '')}"] = [
+            number(r.get(column)) for column, _ in TABLE_OPS]
+    return samples
+
+
+def table_loads(samples: list[tuple[datetime, dict[str, list[float]]]],
+                step: int) -> list[TableLoad]:
+    """What each table did between one sample and the next, per minute, filed under the
+    step the middle of that time fell in. The busiest tables first."""
+    loads: dict[str, TableLoad] = {}
+    minutes: dict[str, dict[datetime, float]] = {}
+    for (before, earlier), (moment, now) in zip(samples, samples[1:]):
+        seconds = (moment - before).total_seconds()
+        if seconds <= 0 or not earlier or not now:
+            continue
+        middle = before + timedelta_seconds(seconds / 2)
+        midnight = middle.replace(hour=0, minute=0, second=0, microsecond=0)
+        at = midnight + timedelta_seconds((middle - midnight).total_seconds() // step * step)
+        for table, counts in now.items():
+            base = earlier.get(table)
+            if base is None:
+                # Not in a full list: unknown. Not in a shorter one: nothing had touched it.
+                if len(earlier) >= TABLE_SAMPLE_ROWS:
+                    continue
+                base = [0.0] * len(TABLE_OPS)
+            if any(c < b for c, b in zip(counts, base)):
+                continue  # the totals were reset, or the table was rebuilt
+            load = loads.setdefault(table, TableLoad(table))
+            for (_, op), c, b in zip(TABLE_OPS, counts, base):
+                series = load.rows.setdefault(op, {})
+                series[at] = series.get(at, 0.0) + c - b
+            spent = minutes.setdefault(table, {})
+            spent[at] = spent.get(at, 0.0) + seconds / 60
+    for table, load in loads.items():
+        for series in load.rows.values():
+            for at in series:
+                series[at] /= minutes[table][at]
+    return sorted(loads.values(), key=lambda t: -sum(
+        sum(v.values()) for op, v in t.rows.items() if op != "read"))
+
+
+def render_table_loads(timeline: Timeline, clock: str) -> str:
+    """When a table had far more rows read or written than usual. Unlike the digest totals,
+    this counts prepared statements too, though it cannot say which statement it was."""
+    if not timeline.tables:
+        return ""
+    step = max(60, timeline.step)
+    rows, plain = [], 0
+    for load in timeline.tables:
+        found = []
+        for _, op in TABLE_OPS:
+            series = load.rows.get(op, {})
+            if len(series) < 5:
+                continue
+            level = statistics.median(series.values())
+            more = find_stretches(dict(sorted(series.items())), level, 1.5,
+                                  max(LOAD_CALLS_LEAST, 0.1 * level), step)
+            if more:
+                found.append([html.escape(load.table), op, format_number(level) if level else "0",
+                              stretches_text(more, clock, format_number, 4)])
+        if found:
+            rows.extend(found)
+        else:
+            plain += 1
+    if not rows:
+        return ""
+    return (
+        "<h3>Tables over time</h3>"
+        '<p class="lead">Rows read, inserted, updated and deleted in each table per minute, from '
+        "Performance Schema's table I/O totals sampled once a minute. They count every statement, "
+        "prepared ones included, but not which statement it was: compare the times with "
+        "<em>Statements over time</em> and the timeline. Listed when a figure was at least 1.5 "
+        "times its usual level (its median) and clearly more; in brackets, the highest. A rise "
+        "in rows read with no rise in disk reads is the same rows read again."
+        + (f" {plain} other table{'s' if plain > 1 else ''} showed no such rise." if plain else "")
+        + "</p>"
+        + table_html(["Table", "Rows", "Usual per minute", "Well above usual"], rows))
+
+
+def timeline_step(seconds: float) -> int:
+    """The shortest step that keeps the timeline to a length people read: a minute
+    for an hour's window, half a minute for ten minutes."""
+    for step in TIMELINE_STEPS:
+        if seconds / step <= (30 if step < 60 else 75):
+            return step
+    return TIMELINE_STEPS[-1]
+
+
+def build_timeline(status: Samples, cpu: Samples, transactions: Samples,
+                   processes: list[tuple[datetime, list[Session]]],
+                   opened: list[tuple[datetime, list[tuple[str, str, float, int, int]]]],
+                   ) -> Timeline | None:
+    """Line the sampled streams up on the clock. Reads every sample, not the charts."""
+    known = [t for t in status.times if t is not None] + [t for t, _ in processes]
+    if len(known) < 2 or max(known) <= min(known):
+        return None
+    timeline = Timeline(step=timeline_step((max(known) - min(known)).total_seconds()),
+                        exact=status.time_source != TIME_EVEN)
+
+    def row_start(moment: datetime) -> datetime:
+        midnight = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+        steps = int((moment - midnight).total_seconds() // timeline.step)
+        return midnight + timedelta_seconds(steps * timeline.step)
+
+    def row_at(moment: datetime) -> TimelineRow:
+        return timeline.rows.setdefault(row_start(moment), TimelineRow())
+
+    def gauge(moment: datetime | None, key: str, value: float | None) -> None:
+        if moment is not None and value is not None:
+            row_at(moment).gauges.setdefault(key, []).append(value)
+
+    for idx, sample in enumerate(status.rows):
+        moment = status.times[idx]
+        if moment is None:
+            continue
+        gauge(moment, "running", sample.get("Threads_running"))
+        gauge(moment, "connected", sample.get("Threads_connected"))
+        gauge(moment, "history", sample.get("Innodb_history_list_length"))
+        age, most = sample.get("Innodb_checkpoint_age"), sample.get("Innodb_checkpoint_max_age")
+        if age is not None and most:
+            gauge(moment, "checkpoint", age / most * 100)
+        earlier = status.times[idx - 1] if idx else None
+        if earlier is None:
+            continue
+        row, before = row_at(moment), status.rows[idx - 1]
+        # A sample cut short may lack Uptime: that is no restart.
+        if "Uptime" in sample and "Uptime" in before and sample["Uptime"] < before["Uptime"]:
+            # Every counter started again from zero: the difference means nothing.
+            row.restarted = True
+            continue
+        # Two samples can carry the same second. What was counted between them still counts.
+        gap = max(0.0, (moment - earlier).total_seconds())
+        pieces = [(row, gap)]
+        if gap > timeline.step:
+            # Samples are missing. Spread what was counted over the rows the gap covers,
+            # rather than pile it into the last.
+            pieces, at = [], earlier
+            while at < moment:
+                start = row_start(at)
+                end = min(moment, start + timedelta_seconds(timeline.step))
+                piece = row_at(at)
+                piece.spread = piece.spread or start > earlier
+                pieces.append((piece, (end - at).total_seconds()))
+                at = end
+        for piece, seconds in pieces:
+            share = seconds / gap if gap else 1.0
+            piece.seconds += seconds
+            for key, names, _ in TIMELINE_COUNTERS:
+                for name in names:
+                    if name in sample and name in before:
+                        piece.counters[key] = (piece.counters.get(key, 0.0)
+                                               + max(0.0, sample[name] - before[name]) * share)
+
+    timeline.cpu_exact = cpu.time_source != TIME_EVEN or not cpu.rows
+    for moment, sample in zip(cpu.times, cpu.rows):
+        idle = sample.get("idle", sample.get("id"))
+        waiting = sample.get("iowait", sample.get("wa", 0.0))
+        gauge(moment, "cpu", None if idle is None else max(0.0, 100.0 - idle - waiting))
+    for moment, sample in zip(transactions.times, transactions.rows):
+        gauge(moment, "oldest_trx", sample.get("oldest_active_s"))
+
+    timeline.process_samples = len(processes)
+    timeline.sessions_seen = sum(len(sessions) for _, sessions in processes)
+    for moment, sessions in processes:
+        row = row_at(moment)
+        now: dict[str, int] = {}
+        stuck: dict[str, int] = {}
+        held: dict[str, list[int]] = {}
+        for session in sessions:
+            if (session.command not in ("Daemon", "Slave_IO", "Slave_SQL", "Slave_worker",
+                                        "Binlog Dump") and session.user != "system user"):
+                # The port differs per connection; the rest says who it is.
+                account = f"{session.user}@{session.host.rpartition(':')[0] or session.host}"
+                counts = held.setdefault(account, [0, 0])
+                counts[0] += 1
+                counts[1] += not session.running
+            if not session.running:
+                continue
+            now[session.statement] = now.get(session.statement, 0) + 1
+            if session.state.startswith("Waiting"):
+                stuck[session.state] = stuck.get(session.state, 0) + 1
+            seen = timeline.statements.setdefault(session.statement, StatementSighting())
+            seen.accounts.add(session.user)
+            if session.user != "system user":
+                # A replica thread's Time can be its lag behind the primary.
+                seen.longest = max(seen.longest, session.seconds)
+        for account, (total, idle) in held.items():
+            timeline.accounts.setdefault(account, []).append((moment, total, idle))
+        for shape, sessions_now in now.items():
+            seen = timeline.statements[shape]
+            seen.samples += 1
+            seen.sessions += sessions_now
+            seen.most_at_once = max(seen.most_at_once, sessions_now)
+            seen.first = seen.first or moment
+            seen.last = moment
+            row.running[shape] = max(row.running.get(shape, 0), sessions_now)
+        for state, sessions_now in stuck.items():
+            row.waiting[state] = max(row.waiting.get(state, 0), sessions_now)
+        row.running_samples.append(now)
+
+    timeline.transaction_samples = len(opened)
+    timeline.open_transactions = follow_transactions(opened, processes)
+    return timeline
+
+
+def follow_transactions(opened: list[tuple[datetime, list[tuple[str, str, float, int, int]]]],
+                        processes: list[tuple[datetime, list[Session]]]) -> list[OpenTransaction]:
+    """One entry per transaction, however many samples saw it, longest first.
+
+    The same thread with the same start time is the same transaction. Its number is
+    no guide: InnoDB gives it one only when it first writes or locks."""
+    found: list[OpenTransaction] = []
+    by_thread: dict[str, list[OpenTransaction]] = {}
+    times = [moment for moment, _ in processes]
+    for moment, transactions in opened:
+        # The two streams are sampled one after the other, so normally within a second.
+        at = bisect.bisect_left(times, moment)
+        near = [i for i in (at - 1, at) if 0 <= i < len(times)
+                and abs((times[i] - moment).total_seconds()) <= 5]
+        nearest = min(near, key=lambda i: abs((times[i] - moment).total_seconds()), default=None)
+        sessions = ({session.thread: session for session in processes[nearest][1]}
+                    if nearest is not None else {})
+        for thread, account, age, locks, undo in transactions:
+            started = moment - timedelta_seconds(age)
+            same = by_thread.setdefault(thread, [])
+            match = next((t for t in same if abs((t.started - started).total_seconds()) <= 3), None)
+            if match is None:
+                match = OpenTransaction(thread=thread, account=account, started=started,
+                                        last_seen=moment)
+                found.append(match)
+                same.append(match)
+            match.last_seen = moment
+            match.samples += 1
+            match.row_locks = max(match.row_locks, locks)
+            match.undo_entries = max(match.undo_entries, undo)
+            match.looked = match.looked or nearest is not None
+            session = sessions.get(thread)
+            if session:
+                # InnoDB's line can be read more than one way; the process list's cannot.
+                match.account = session.user or match.account
+                doing = session.statement if session.running else "idle"
+                match.doing[doing] = match.doing.get(doing, 0) + 1
+    return sorted(found, key=lambda t: -t.seconds)
 
 
 def parse_innodb_status_transactions(path: Path | None, window: Window) -> Samples:
@@ -918,7 +1618,6 @@ def parse_innodb_status_transactions(path: Path | None, window: Window) -> Sampl
     times: list[datetime | None] = []
     rows: list[dict[str, float]] = []
     current: dict[str, float] | None = None
-    active = re.compile(r"^---TRANSACTION .*?, ACTIVE (?:\(PREPARED\) )?(\d+) sec")
     for line in open_text(path):
         if line.startswith("#TS"):
             current = {"oldest_active_s": 0.0}
@@ -927,7 +1626,7 @@ def parse_innodb_status_transactions(path: Path | None, window: Window) -> Sampl
             continue
         if current is None:
             continue
-        match = active.match(line.strip())
+        match = _ACTIVE_TRANSACTION.match(line.strip())
         if match:
             current["oldest_active_s"] = max(current["oldest_active_s"], float(match.group(1)))
     if any(t is not None for t in times):
@@ -1118,20 +1817,44 @@ def useful(chart: Chart) -> bool:
 
 
 def downsample_chart(chart: Chart, max_points: int) -> Chart:
+    """Thin a chart to about `max_points` points without losing its peaks.
+
+    Each run of samples becomes two points, its lowest and highest value in the order
+    they came. Keeping every n-th sample instead drops any spike shorter than n."""
     if max_points <= 0:
         return chart
     length = max((len(v) for v in chart.series.values()), default=0)
     if length <= max_points:
         return chart
-    step = max(1, math.ceil(length / max_points))
+    step = math.ceil(length / max(1, max_points // 2))
+    times: list[datetime | None] = []
+    series: dict[str, list[float | None]] = {name: [] for name in chart.series}
+    for start in range(0, length, step):
+        end = min(start + step, length)
+        ends = (start, end - 1) if end - start > 1 else (start,)
+        if chart.times:
+            times.extend(chart.times[i] if i < len(chart.times) else None for i in ends)
+        for name, values in chart.series.items():
+            known = [(v, i) for i, v in enumerate(values[start:end]) if v is not None]
+            if not known:
+                series[name].extend([None] * len(ends))
+                continue
+            low, high = min(known), max(known, key=lambda k: (k[0], -k[1]))
+            pair = [low[0], high[0]] if low[1] <= high[1] else [high[0], low[0]]
+            if len(known) < end - start and len(ends) == 2:
+                # A gap, such as a restart, inside the run: keep the peak and the break, so
+                # the line is not drawn across it.
+                pair = [high[0], None]
+            series[name].extend(pair[:len(ends)])
     return Chart(
         title=chart.title,
         unit=chart.unit,
         kind=chart.kind,
         description=chart.description,
-        series={name: values[::step] for name, values in chart.series.items()},
-        times=chart.times[::step],
+        series=series,
+        times=times,
         time_source=chart.time_source,
+        stats=chart.stats,
     )
 
 
@@ -1207,14 +1930,17 @@ def render_html(
                     render_raw_config(env)),
             section("", "Appendix B: Methodology",
                     "", render_methodology(env, window)),
+            section("", "Appendix C: Statements in Full", "", render_full_statements(env, window)),
+            section("", "Appendix D: Table Definitions", "", render_definitions(env, window)),
         ]
         body = "".join(sections)
         title_line = f"{env.var('version', 'MariaDB')} · {env.var('hostname', '')}"
     else:
         body = section("", "Sampled Metrics",
                        "No environment collection was supplied, so only sampled metrics are shown.",
-                       window_quality_note(window, env)
-                       + window_activity_note(window, env, charts) + charts_html)
+                       window_quality_note(window, env) + collector_errors_note(window)
+                       + window_activity_note(window, env, charts) + render_timeline(window, env)
+                       + charts_html)
         title_line = ""
 
     summary = render_summary(window, charts, env)
@@ -1450,7 +2176,11 @@ th, td {{
   vertical-align: top;
 }}
 th {{ color: var(--muted); font-weight: 600; white-space: nowrap; }}
-td:first-child {{ white-space: nowrap; }}
+td:first-child, .ts {{ white-space: nowrap; }}
+.dense th, .dense td {{ padding: 4px 6px; font-size: 12px; }}
+.dense th {{ white-space: normal; vertical-align: bottom; }}
+.dense td {{ white-space: nowrap; }}
+.dense th:last-child, .dense td:last-child {{ white-space: normal; min-width: 22ch; }}
 tbody tr:hover {{ background: var(--row-hover); }}
 code {{
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -1467,6 +2197,7 @@ pre {{
   overflow-x: auto;
   font-size: 11.5px;
 }}
+pre.wrap {{ white-space: pre-wrap; }}
 .sev {{
   display: inline-block;
   padding: 1px 7px;
@@ -1489,6 +2220,7 @@ pre {{
   font-size: 12.5px;
 }}
 .prov p {{ margin: 6px 0; }}
+.prov p.item {{ margin: 3px 0 3px 1.6em; text-indent: -1.2em; }}
 .prov h4 {{ margin: 2px 0 8px; font-size: 13px; font-weight: 650; color: var(--text); }}
 .prov-ai {{
   background: var(--ai-tint);
@@ -1563,10 +2295,24 @@ svg {{ width: 100%; height: 260px; display: block; }}
   header {{ position: static; border-bottom: 1px solid #bbb; }}
   .theme-toggle {{ display: none; }}
   .stat, .card, .report-section {{ background: none; border: 1px solid #ddd; }}
-  .report-section, .card, .prov, .tablewrap {{ break-inside: avoid; page-break-inside: avoid; }}
-  h2, h3 {{ break-after: avoid; page-break-after: avoid; }}
+  /* Long blocks flow across pages; only small ones are kept whole. Keeping a whole section
+     or note together pushed it to the next page and left the last one half empty. */
+  .stat, .chart, figure, svg, tr, .prov p, .prov h4, pre {{
+    break-inside: avoid; page-break-inside: avoid; }}
+  h2, h3, h4, .prov-meta {{ break-after: avoid; page-break-after: avoid; }}
+  .report-section {{ padding: 14px 16px; }}
+  thead {{ display: table-header-group; }}
+  /* Wide tables are not cut at the page edge: they shrink and wrap instead. */
+  .tablewrap {{ overflow: visible; }}
+  table {{ font-size: 10.5px; }}
+  .dense th, .dense td {{ font-size: 9.5px; padding: 3px 4px; white-space: normal; }}
+  .dense td:first-child {{ white-space: nowrap; }}
+  pre {{ white-space: pre-wrap; font-size: 10px; }}
+  /* On paper the page is the measure: the screen's reading width leaves a third of it empty. */
+  .prov, .lead, .caveat, .unavailable, p {{ max-width: none; }}
   a {{ color: inherit; text-decoration: none; }}
 }}
+@page {{ size: A4; margin: 12mm 11mm; }}
 </style>
 </head>
 <body>
@@ -1841,13 +2587,23 @@ def pct(part: float, whole: float, digits: int = 1) -> str:
     return f"{value:.{digits}f}%"
 
 
+_DATE_TIME = re.compile(r"(?:\d{4}-)?\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?")
+
+
+def keep_times_whole(cell: str) -> str:
+    """Keep each date and time on one line: a narrow column, in print above all, would
+    otherwise break "12-18" after its hyphen. Only text between tags is touched."""
+    return re.sub(r"(^|>)([^<]+)", lambda m: m.group(1) + _DATE_TIME.sub(
+        lambda t: f'<span class="ts">{t.group(0)}</span>', m.group(2)), cell)
+
+
 def table_html(headers: list[str], rows: list[list[str]], empty: str = "") -> str:
     if not rows:
         return f'<p class="none">{html.escape(empty or "Nothing found.")}</p>'
     head = "".join(f"<th>{html.escape(h)}</th>" for h in headers)
     body = []
     for row in rows:
-        cells = "".join(f"<td>{c}</td>" for c in row)
+        cells = "".join(f"<td>{keep_times_whole(c)}</td>" for c in row)
         body.append(f"<tr>{cells}</tr>")
     return (
         '<div class="tablewrap"><table><thead><tr>'
@@ -1900,13 +2656,15 @@ ADOPTABLE_FEATURES: list[tuple[str, str, str]] = [
 
 # Configuration values reported verbatim in Appendix A.
 RAW_CONFIG_KEYS = [
-    "version", "innodb_buffer_pool_size", "innodb_buffer_pool_instances",
-    "innodb_log_file_size", "innodb_log_buffer_size", "innodb_flush_log_at_trx_commit",
+    "version", "innodb_buffer_pool_size", "innodb_buffer_pool_size_max",
+    "innodb_buffer_pool_instances", "innodb_log_file_size", "innodb_log_buffer_size", "innodb_flush_log_at_trx_commit",
     "innodb_flush_method", "innodb_doublewrite", "innodb_file_per_table",
     "innodb_io_capacity", "innodb_io_capacity_max", "innodb_flush_neighbors",
     "innodb_adaptive_hash_index", "sync_binlog", "binlog_format", "log_bin",
     "max_connections", "thread_cache_size", "table_open_cache", "open_files_limit",
-    "tmp_table_size", "max_heap_table_size", "sort_buffer_size", "join_buffer_size",
+    "max_statement_time", "innodb_lock_wait_timeout", "lock_wait_timeout", "wait_timeout",
+    "interactive_timeout", "idle_transaction_timeout", "idle_write_transaction_timeout",
+    "innodb_print_all_deadlocks", "tmp_table_size", "max_heap_table_size", "sort_buffer_size", "join_buffer_size",
     "read_buffer_size", "read_rnd_buffer_size", "skip_name_resolve", "local_infile",
     "bind_address", "skip_networking",
     "require_secure_transport", "performance_schema", "slow_query_log",
@@ -1920,7 +2678,7 @@ RAW_CONFIG_KEYS = [
 
 BYTE_VARS = {
     "mhnsw_max_cache_size",
-    "innodb_buffer_pool_size", "innodb_log_file_size", "innodb_log_buffer_size",
+    "innodb_buffer_pool_size", "innodb_buffer_pool_size_max", "innodb_log_file_size", "innodb_log_buffer_size",
     "tmp_table_size", "max_heap_table_size", "sort_buffer_size", "join_buffer_size",
     "read_buffer_size", "read_rnd_buffer_size",
 }
@@ -2106,7 +2864,8 @@ def render_overview(env: Env, window: Window) -> str:
         ["Uptime", (html.escape(human_uptime(uptime)) if uptime else "unknown")
          + (f"; started at {html.escape(start_text(env, window))}"
             if start_text(env, window) else "")],
-        ["Databases", f"{schemas.get('schemas','?')} user databases, {size_text}"],
+        ["Databases", f"{schemas.get('schemas','?')} user "
+                      f"database{'' if str(schemas.get('schemas')) == '1' else 's'}, {size_text}"],
         ["Tables", f"{schemas.get('base_tables','?')} tables, ~{html.escape(human_count(float(schemas.get('estimated_rows', 0) or 0)))} rows"],
         ["Connections", f"peak {human_count(env.num('Max_used_connections'))} of {html.escape(env.var('max_connections','?'))} configured"],
         ["InnoDB buffer pool",
@@ -2182,7 +2941,31 @@ def render_identity(env: Env) -> str:
         if hw.get("disk_root_ssd") == "yes":
             disk += " (solid state)"
         rows.append(["Root filesystem", html.escape(disk)])
+    space = datadir_space(env)
+    if space:
+        rows.append(["Space for the data", html.escape(space)])
     return table_html(["Item", "Value"], rows)
+
+
+def datadir_space(env: Env) -> str:
+    """Free space on the filesystem that holds the data directory, from `df -hT`. A rebuild,
+    a bigger redo log or a growing table needs it, and it is the first thing a DBA checks."""
+    datadir = (env.var("datadir") or env.text("datadir")).strip() or "/var/lib/mysql/"
+    best = None
+    for line in env.text("df").splitlines()[1:]:
+        fields = line.split()
+        if len(fields) < 7 or not fields[-1].startswith("/"):
+            continue
+        mount = fields[-1]
+        inside = datadir == mount or datadir.startswith(mount.rstrip("/") + "/")
+        if inside and (best is None or len(mount) > len(best[-1])):
+            best = fields
+    if best is None:
+        return ""
+    source, kind, size, used, free, share, mount = best[:7]
+    where = "the root filesystem" if mount == "/" else mount
+    return (f"{free} free of {size} ({share} used) on {where} ({kind}), which holds "
+            f"{datadir.rstrip('/') or '/'}")
 
 
 @dataclass
@@ -2329,8 +3112,21 @@ def digest_rows(env: Env) -> list[dict[str, str]]:
     return list(rows.values())
 
 
+# Performance Schema's timers are unsigned picoseconds. A call whose end reads earlier than
+# its start (a clock step, or a virtual machine's timer) wraps to nearly 2**64 ps, which shows
+# as a maximum of 18,446,744 s. No real call takes 2**63 ps (106 days), so beyond that it is a
+# wrap, not a duration. The sum wraps back by the same amount, so totals and means stay right.
+PFS_WRAP_MS = 2 ** 63 / 1e9
+
+
+def pfs_max_ms(r: dict[str, str]) -> float | None:
+    """A digest's longest call in ms, or None when its timer wrapped."""
+    value = number(r.get("max_ms"))
+    return None if value >= PFS_WRAP_MS else value
+
+
 def digest_seconds(r: dict[str, str]) -> float:
-    return number(r.get("max_ms")) / 1000
+    return (pfs_max_ms(r) or 0.0) / 1000
 
 
 def cron_digests(env: Env) -> dict[str, CronJob]:
@@ -2351,10 +3147,38 @@ def render_cron(env: Env) -> str:
                 '<p class="none">No crontab entries were found in /etc/crontab or /etc/cron.d. '
                 "Per-user crontabs under /var/spool/cron are read only when the collector may.</p>")
     rows = []
-    def listed(label: str, matched: list[dict[str, str]], count_key: str) -> str:
+
+    def missed(job: CronJob, r: dict[str, str], count_key: str) -> str:
+        """Runs that were due between a statement's first and last call but did not make
+        it. Only the digests count every call; the slow log keeps only the slow ones."""
+        first = parse_timestamp(r.get("first_seen", "").partition(".")[0])
+        last = parse_timestamp(r.get("last_seen", "").partition(".")[0])
+        if count_key != "count_star" or not first or not last or job.fields is None:
+            return ""
+        # Performance Schema stamps a call when it ends, so the first call came from the
+        # last scheduled run at or before its time, which may be a minute or more earlier.
+        moment = first.replace(second=0)
+        for _ in range(24 * 60):
+            if job.runs_at(moment):
+                break
+            moment -= timedelta_seconds(60)
+        due = 0
+        while moment <= last and due < 10_000:
+            due += job.runs_at(moment)
+            moment += timedelta_seconds(60)
+        calls = int(number(r.get(count_key)))
+        if calls >= due:
+            return ""
+        gap = due - calls
+        return (f"; {due} runs were due from the first to the last, so {gap} "
+                f"{'run' if gap == 1 else 'runs'} did not get this far: the job failed, was "
+                "refused a connection or was skipped then")
+
+    def listed(label: str, matched: list[dict[str, str]], count_key: str, job: CronJob) -> str:
         shown = "; ".join(
             f"{short_statement(r.get('statement', ''), 90)} ({human_count(number(r.get(count_key)))} "
-            f"times, last {r.get('last_seen', '')[11:16]})" for r in matched[:3])
+            f"times, last {r.get('last_seen', '')[11:16]}{missed(job, r, count_key)})"
+            for r in matched[:3])
         more = f"; and {len(matched) - 3} more" if len(matched) > 3 else ""
         return f"{label}: {shown}{more}."
 
@@ -2363,8 +3187,8 @@ def render_cron(env: Env) -> str:
         slow = statements_on_schedule(job, env.table("slow_log_summary"), "count",
                                       lambda r: number(r.get("max_s")))
         digests = statements_on_schedule(job, digest_rows(env), "count_star", digest_seconds)
-        found = ([listed("Slow log", slow, "count")] if slow else []) + (
-            [listed("Statement digests", digests, "count_star")] if digests else [])
+        found = ([listed("Slow log", slow, "count", job)] if slow else []) + (
+            [listed("Statement digests", digests, "count_star", job)] if digests else [])
         if found:
             statements = " ".join(found)
         elif job.fields is None:
@@ -2479,7 +3303,9 @@ def render_error_log(env: Env) -> str:
            if stats.get("first") else "")
         + f": {human_count(count('errors'))} errors, {human_count(count('warnings'))} warnings and "
         f"{human_count(count('notes'))} notes, grouped by message with names and numbers replaced "
-        f"by {code('?')}.{partial}</p>")
+        f"by {code('?')}. Refused and aborted connections keep their account, so they group by "
+        f"account; in other groups the example is one of many, and the others may name another "
+        f"table, account or host.{partial}</p>")
     life = ""
     if count("starts"):
         life = ("The server started once in this log, at " if count("starts") == 1
@@ -2611,7 +3437,7 @@ def render_deadlocks(env: Env, window: Window) -> str:
         cells = []
         for number_, tx in enumerate(last.transactions, 1):
             cell = (f"({number_}) " + code(tx.account or "?") + " "
-                    + code(short_statement(tx.statement or "statement not shown", 160)))
+                    + code(short_statement(tx.statement or "statement not shown")))
             if tx.waits_for:
                 cell += "<br>waits for " + html.escape(tx.waits_for)
             if number_ == last.rolled_back:
@@ -2687,7 +3513,11 @@ def render_connections(env: Env) -> str:
          "Connections open when the collection ran"],
         ["Peak connections", f"{human_count(peak)}" + (f" ({pct(peak, max_conn)} of the limit)" if max_conn else "")
          + (f", at {html.escape(peak_time)}" if peak_time else ""),
-         "Highest simultaneous connections since the last restart"],
+         "Highest simultaneous connections since the last restart"
+         + (". One more than the limit: MariaDB keeps one connection for an account with the "
+            "CONNECTION ADMIN privilege (part of SUPER and ALL PRIVILEGES), and one was used. "
+            "If an application account holds that privilege, it can take the slot meant for "
+            "the administrator who would fix things" if max_conn and peak > max_conn else "")],
         [code("max_connections"), html.escape(env.var("max_connections", "?")),
          "Configured connection limit"],
     ]
@@ -2723,6 +3553,493 @@ def render_connections(env: Env) -> str:
             "or locks, or an application with no connection pool; the error log in section 2 and "
             "the charts in section 5 show when it happened.</p>")
     return table_html(["Setting / metric", "Value", "What it means"], rows) + note
+
+
+def step_text(seconds: int) -> str:
+    for size, name in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        if seconds % size == 0:
+            count = seconds // size
+            return name if count == 1 else f"{count} {name}s"
+    return f"{seconds} seconds"
+
+
+def step_count(value: float) -> str:
+    return human_count(round(value))
+
+
+# Statement shapes given a number of their own; the rest are counted as "other".
+TIMELINE_STATEMENTS = 20
+
+
+TIMELINE_MODES = {key: mode for key, _, mode in TIMELINE_COUNTERS}
+
+# A history list shorter than this is everyday purge lag.
+HISTORY_WORTH_SHOWING = 10_000
+
+
+def step_value(row: TimelineRow, key: str) -> float | None:
+    """A counter's figure for one step: per second, or the count for the whole step."""
+    if not row.seconds or key not in row.counters:
+        return None
+    value = row.counters[key]
+    if key == "aborted":
+        # The server counts a refusal at max_connections here as well.
+        value = max(0.0, value - row.counters.get("refused", 0.0))
+    return value / row.seconds if TIMELINE_MODES[key] == "rate" else value
+
+
+def statements_by_sessions(timeline: Timeline) -> list[str]:
+    return sorted(timeline.statements, key=lambda q: (-timeline.statements[q].sessions, q))
+
+
+def statement_names(timeline: Timeline | None) -> dict[str, str]:
+    """S1, S2, … for the statements the process list caught, the most frequent first."""
+    if timeline is None:
+        return {}
+    return {shape: f"S{i}" for i, shape in
+            enumerate(statements_by_sessions(timeline)[:TIMELINE_STATEMENTS], 1)}
+
+
+# What the list of stretches looks at: key, label, what counts as standing out,
+# and the least an increase must amount to. A number is times the usual level; a
+# text such as ">=90" is a level of its own, where "usual" is no guide because
+# the limit is what matters.
+STANDOUTS = (
+    ("statements", "Statements/s", 1.5, 1.0),
+    ("selects", "Selects/s", 1.5, 1.0),
+    ("writes", "Writes/s", 1.5, 1.0),
+    ("connects", "New connections", 2.0, 20.0),
+    ("connected", "Connected sessions", 1.5, 10.0),
+    ("refused", "Connections refused", 2.0, 1.0),
+    ("aborted", "Other failed connects", 2.0, 5.0),
+    ("running", "Running sessions (average)", 1.5, 3.0),
+    ("cpu", "CPU", ">=90", 0.0),
+    ("slow", "Slow queries", 1.5, 10.0),
+    ("index_rows", "Index rows/s", 1.5, 10_000.0),
+    ("scan_rows", "Scan rows/s", 1.5, 10_000.0),
+    ("disk_reads", "Disk reads/s", 1.5, 100.0),
+    ("tmp_disk", "Temporary tables on disk", 2.0, 60.0),
+    ("redo", "Redo written/s", 2.0, 100_000.0),
+    ("checkpoint", "Checkpoint age", ">=75", 0.0),
+    ("lock_waits", "Row lock waits", 2.0, 20.0),
+    ("lock_time", "Time spent in row lock waits (ms)", 2.0, 1000.0),
+    ("deadlocks", "Deadlocks", 2.0, 1.0),
+    ("oldest_trx", "Oldest transaction (s)", ">=30", 0.0),
+    ("history", "History list", 2.0, HISTORY_WORTH_SHOWING),
+)
+
+
+def figure_format(key: str) -> Callable[[float], str]:
+    if key in ("cpu", "checkpoint"):
+        return lambda v: f"{v:.0f}%"
+    if TIMELINE_MODES.get(key) == "rate" or key == "running":
+        return format_number
+    return lambda v: human_count(round(v))
+
+
+def find_standouts(
+        timeline: Timeline,
+        ) -> list[tuple[str, str, Callable[[float], str], list[tuple[datetime, datetime, float, float]]]]:
+    """(label, usual level, format, [(first step, last step, highest, times usual)]) per figure.
+
+    Usual is the median over the steps that had traffic, so an hour that was
+    mostly overloaded has a high usual level, and the quiet edges do not lower it."""
+    times = sorted(timeline.rows)
+    half = timeline.step / 2
+    traffic = {t: step_value(timeline.rows[t], "statements") for t in times
+               if timeline.rows[t].seconds >= half}
+    traffic = {t: v for t, v in traffic.items() if v is not None}
+    if len(traffic) < 5:
+        return []
+    busy = [t for t in times if traffic.get(t, 0) >= statistics.median(traffic.values()) * 0.1]
+
+    def value(row: TimelineRow, key: str) -> float | None:
+        if key in TIMELINE_MODES:
+            return step_value(row, key)
+        values = row.gauges.get(key)
+        if not values:
+            return None
+        return sum(values) / len(values) if key in ("running", "cpu") else max(values)
+
+    found = []
+    for key, label, limit, least in STANDOUTS:
+        # Rates only where there was traffic, so the quiet edges do not count as a fall. A
+        # gauge everywhere: sessions piling up while traffic stops is a stall.
+        steps = busy if key in TIMELINE_MODES else times
+        values = {t: v for t in steps if (v := value(timeline.rows[t], key)) is not None}
+        if not values:
+            continue
+        usual = statistics.median(values.values())
+        stretches = find_stretches(values, usual, limit, least, timeline.step)
+        if stretches:
+            show = figure_format(key)
+            if key == "cpu" and not timeline.cpu_exact:
+                label += " (approximate time)"
+            found.append((label, show(usual), show, stretches))
+    return found
+
+
+def find_stretches(values: dict[datetime, float], usual: float, limit: float | str, least: float,
+                   step: int) -> list[tuple[datetime, datetime, float, float]]:
+    """(first step, last step, highest, times usual) for each run of steps well above usual.
+    `limit` is times the usual level, or a level of its own such as ">=90"."""
+    fixed = float(limit[2:]) if isinstance(limit, str) else None
+    stretches: list[list] = []
+    for moment, v in values.items():
+        if v < fixed if fixed is not None else (v < usual * limit or v - usual < least):
+            continue
+        # One ordinary step does not end a stretch.
+        if stretches and (moment - stretches[-1][1]).total_seconds() <= 2 * step:
+            stretches[-1][1] = moment
+            stretches[-1][2] = max(stretches[-1][2], v)
+        else:
+            stretches.append([moment, moment, v])
+    return [(a, b, most, most / usual if usual and fixed is None else 0.0)
+            for a, b, most in stretches]
+
+
+def stretches_text(stretches: list[tuple[datetime, datetime, float, float]], clock: str,
+                   show: Callable[[float], str], most_listed: int = 8) -> str:
+    kept = sorted(sorted(stretches, key=lambda x: -x[2])[:most_listed])
+    cells = []
+    for first, last, most, times_usual in kept:
+        # Across midnight the clock carries the date; once is enough for a stretch in one day.
+        end_clock = clock.split(" ")[-1] if " " in clock and first.date() == last.date() else clock
+        when = first.strftime(clock) + ("" if first == last else f"–{last.strftime(end_clock)}")
+        ratio = f", {times_usual:.1f}×" if 0 < times_usual < 100 else (
+            ", over 100×" if times_usual else "")
+        cells.append(f"<strong>{when}</strong> ({show(most)}{ratio})")
+    more = len(stretches) - len(kept)
+    return "; ".join(cells) + (f"; {more} lower" if more else "")
+
+
+def render_standouts(timeline: Timeline, clock: str) -> str:
+    found = find_standouts(timeline)
+    if not found:
+        return ""
+    rows = []
+    for label, usual, show, stretches in found:
+        rows.append([html.escape(label), html.escape(usual), stretches_text(stretches, clock, show)])
+    lead = (
+        f"Where a figure was well above its usual level, which is its median over each "
+        f"{step_text(timeline.step)} of the window that had traffic. In brackets, the highest "
+        "value and how many times the usual that is. Times name the first and last "
+        f"{step_text(timeline.step)}. Listed from 1.5 or 2 times the usual, and only where the "
+        "rise is more than a handful; CPU from 90%, checkpoint age from 75% and an open "
+        "transaction from 30 seconds. A stretch is not a fault: more "
+        "traffic, a scheduled job and an incident all show here. Where most of the window was "
+        "busy, the usual level is high too, and the timeline shows better when it began.")
+    return ('<h3>Stretches that stand out</h3><p class="lead">' + html.escape(lead) + "</p>"
+            + table_html(["Figure", "Usual", "Well above it"], rows))
+
+
+# Statements shown over time, and the least a rise must amount to.
+LOADS_MAX = 20
+LOAD_CALLS_LEAST = 10.0
+
+
+def prepared_note(env: Env | None) -> str:
+    """Performance Schema does not count a prepared statement executed over the binary
+    protocol (MDEV-38103), so its statement tables can miss most of a workload. Tried on
+    MariaDB 11.8: a prepared UPDATE added nothing to the digest table, the same UPDATE as
+    text did."""
+    if env is None:
+        return ""
+    executed, questions = env.num("Com_stmt_execute"), env.num("Questions")
+    if not questions or executed < 0.05 * questions:
+        return ""
+    return (
+        '<p class="caveat">' + f"{executed / questions:.0%} of the statements since the server "
+        f"started ({human_count(executed)} of {human_count(questions)}) ran as prepared "
+        "statements (" + code("Com_stmt_execute") + "). Performance Schema does not count a "
+        "prepared statement executed over the binary protocol (MDEV-38103), so those are "
+        "missing from its statement tables here, however often they ran; the slow log and the "
+        "process list do see them. Many drivers prepare queries that have parameters; MariaDB "
+        "Connector/Python does so for INSERT, UPDATE and DELETE.</p>")
+
+
+def render_statement_loads(timeline: Timeline, names: dict[str, str], clock: str,
+                           env: Env | None = None) -> str:
+    """When each statement ran more often, or took longer, than it usually did."""
+    section = statement_loads_html(timeline, names, clock)
+    note = prepared_note(env)
+    if not section or not note:
+        return section
+    head, _, rest = section.partition("</p>")
+    return head + "</p>" + note + rest
+
+
+def statement_loads_html(timeline: Timeline, names: dict[str, str], clock: str) -> str:
+    if not timeline.loads:
+        why = {
+            "missing": "This collection has no per-minute statement totals: the collector that "
+                       "made it is older than the sampling (added after Vibe DBA 1.1). So the "
+                       "report cannot say which statements rose in a stretch; the timeline's last "
+                       "column, from the process list, is the only clue, and it misses short "
+                       "statements. Collect again with a current collector to see it.",
+            "empty": "Performance Schema's statement totals came back empty, so the report cannot "
+                     "say which statements rose in a stretch. Performance Schema is probably off "
+                     "(it needs performance_schema=ON and a restart), or its digest table is "
+                     "disabled.",
+        }.get(timeline.loads_state)
+        return f'<h3>Statements over time</h3><p class="lead">{why}</p>' if why else ""
+    step = max(60, timeline.step)
+    known = len({t for load in timeline.loads for t in load.calls})
+    if known < 5:
+        return (
+            "<h3>Statements over time</h3>"
+            '<p class="lead">Performance Schema\'s statement totals are sampled once a minute. '
+            f"This window gave {known} interval{'s' if known != 1 else ''} to compare, and judging "
+            "when a statement ran more often or slower than usual needs at least 5. Collect for "
+            "longer to see it.</p>")
+    keys = {statement_key(q): name for q, name in names.items()}
+    rows, plain, unjudged = [], 0, 0
+    busiest = timeline.loads[:LOADS_MAX]
+    # A cheap statement that suddenly runs far more often matters too.
+    others = [q for q in timeline.loads[LOADS_MAX:]
+              if q.calls and sum(q.calls.values()) / len(q.calls) >= LOAD_CALLS_LEAST]
+    for load in busiest + sorted(others, key=lambda q: -sum(q.calls.values()))[:10]:
+        if len(load.calls) < 5:
+            unjudged += 1
+            continue
+        steps = sorted(load.calls)
+        usual_calls = statistics.median(load.calls.values())
+        more = find_stretches({t: load.calls[t] for t in steps}, usual_calls, 1.5,
+                              LOAD_CALLS_LEAST, step)
+        means = {t: load.ms[t] / load.calls[t] for t in steps if load.calls[t] >= 1}
+        usual_mean = statistics.median(means.values()) if means else 0.0
+        slower = find_stretches(means, usual_mean, 3.0, 10.0, step)
+        if not more and not slower:
+            plain += 1
+            continue
+        rows.append([statement_cell(load.statement, keys), format_number(usual_calls),
+                     stretches_text(more, clock, format_number, 5) if more else "–",
+                     format_ms(usual_mean),
+                     stretches_text(slower, clock, format_ms, 5) if slower else "–"])
+    if not rows:
+        return (
+            "<h3>Statements over time</h3>"
+            '<p class="lead">From Performance Schema\'s totals for the statements that took the '
+            "most time, sampled once a minute. None of them ran at least 1.5 times as often as "
+            "usual, or 3 times slower, at any point in the window"
+            + (f"; {unjudged} were in the list too seldom to judge" if unjudged else "")
+            + ".</p>")
+    return (
+        "<h3>Statements over time</h3>"
+        '<p class="lead">From Performance Schema\'s totals for the statements that took the most '
+        "time, sampled once a minute. Unlike the process list they count every call, however "
+        "short. Figures are per minute"
+        + (f", averaged over each {step_text(step)}" if step > 60 else "")
+        + ". More calls is when a statement ran at least 1.5 times as often as usual (its median) "
+        "and at least 10 more a minute: the application asked for more. Slower is when its mean "
+        "was at least 3 times its usual: the same work took longer. In brackets, the highest. A "
+        "statement that was outside the sampled list at times is judged only where it was in it."
+        + (f" {plain} other statement{'s' if plain > 1 else ''} showed neither." if plain else "")
+        + (f" {unjudged} were in the list too seldom to judge." if unjudged else "")
+        + "</p>"
+        + table_html(["Statement", "Usual calls/min", "More calls", "Usual mean", "Slower"], rows))
+
+
+def render_account_sessions(timeline: Timeline, clock: str) -> str:
+    """Who held the connections, idle ones included: what a full max_connections needs."""
+    if not timeline.accounts or not timeline.process_samples:
+        return ""
+    rows = []
+    for account, samples in sorted(timeline.accounts.items(),
+                                   key=lambda a: -max(n for _, n, _ in a[1])):
+        counts = [n for _, n, _ in samples] + [0] * (timeline.process_samples - len(samples))
+        when, most, idle = max(samples, key=lambda x: x[1])
+        rows.append([html.escape(account), format_number(statistics.median(counts)) if
+                     statistics.median(counts) % 1 else human_count(statistics.median(counts)),
+                     human_count(most), human_count(idle), when.strftime(clock),
+                     f"{len(samples)} of {timeline.process_samples}"])
+    more = len(rows) - 15
+    return (
+        "<h3>Sessions by account</h3>"
+        '<p class="lead">From the same process list samples, idle sessions included: which account '
+        "and host held the connections, and how many of them were doing nothing.</p>"
+        + table_html(["Account", "Usual sessions", "Most at once", "Idle of those", "When",
+                      "Seen in samples"], rows[:15])
+        + (f'<p class="lead">{more} more accounts, with fewer sessions, are not listed.</p>'
+           if more > 0 else ""))
+
+
+def render_timeline(window: Window, env: Env | None = None) -> str:
+    """The window step by step, so a spike has a time and company, in the HTML and in
+    the text report alike: the charts' shapes do not survive as text."""
+    timeline = window.timeline
+    if timeline is None:
+        return ""
+    times = sorted(timeline.rows)
+    days = times[0].date() != times[-1].date()
+    clock = ("%m-%d " if days else "") + ("%H:%M" if timeline.step >= 60 else "%H:%M:%S")
+    moment_clock = ("%m-%d " if days else "") + "%H:%M:%S"
+    names = statement_names(timeline)
+    shapes = statements_by_sessions(timeline)
+    counter = step_value
+
+    def mean_max(values: list[float]) -> str:
+        return f"{format_number(sum(values) / len(values))} ({human_count(max(values))})"
+
+    def caught(row: TimelineRow) -> str:
+        parts = [f"{names[q]} ×{row.running[q]}" for q in shapes if q in names and q in row.running]
+        # The most at once in one sample: adding up each statement's peak would count
+        # sessions from different samples together.
+        other = max((sum(n for q, n in sample.items() if q not in names)
+                     for sample in row.running_samples), default=0)
+        if other:
+            parts.append(f"other ×{other}")
+        text = ", ".join(parts)
+        if row.waiting:
+            text += ("; " if text else "") + ", ".join(
+                f"{state} ×{n}" for state, n in sorted(row.waiting.items(), key=lambda w: -w[1]))
+        if row.restarted:
+            text = "server restarted" + ("; " if text else "") + text
+        if row.spread:
+            text = "status samples missing: counts spread evenly" + ("; " if text else "") + text
+        return html.escape(text)
+
+    def gauge_cell(key: str, show):
+        return lambda row: show(row.gauges[key]) if row.gauges.get(key) else None
+
+    def counter_cell(key: str):
+        show = format_number if TIMELINE_MODES[key] == "rate" else step_count
+        return lambda row: None if counter(row, key) is None else show(counter(row, key))
+
+    def counter_used(key: str) -> bool:
+        return any(counter(row, key) for row in timeline.rows.values())
+
+    def gauge_used(key: str) -> bool:
+        return any(v for row in timeline.rows.values() for v in row.gauges.get(key, []))
+
+    peak_percent = lambda values: f"{max(values):.0f}%"
+    noted = any(row.running or row.waiting or row.restarted for row in timeline.rows.values())
+    # Header, name in the "stayed at zero" sentence, whether it has anything, cell.
+    columns = [
+        ("Statements/s", "statements", counter_used("statements"), counter_cell("statements")),
+        ("Selects/s", "SELECT statements", counter_used("selects"), counter_cell("selects")),
+        ("Writes/s", "write statements", counter_used("writes"), counter_cell("writes")),
+        ("Running", "running sessions", gauge_used("running"), gauge_cell("running", mean_max)),
+        ("Connected", "connected sessions", gauge_used("connected"),
+         gauge_cell("connected", lambda values: human_count(max(values)))),
+        ("Slow", "slow queries", counter_used("slow"), counter_cell("slow")),
+        ("Index rows/s", "rows read through an index", counter_used("index_rows"),
+         counter_cell("index_rows")),
+        ("Scan rows/s", "rows read by scans", counter_used("scan_rows"), counter_cell("scan_rows")),
+        ("Disk reads/s", "buffer pool reads from disk", counter_used("disk_reads"),
+         counter_cell("disk_reads")),
+        ("Lock waits", "row lock waits", counter_used("lock_waits"), counter_cell("lock_waits")),
+        ("Deadlocks", "deadlocks", counter_used("deadlocks"), counter_cell("deadlocks")),
+        ("Refused", "connections refused at max_connections", counter_used("refused"),
+         counter_cell("refused")),
+        ("Other failed connects", "other failed connection attempts", counter_used("aborted"),
+         counter_cell("aborted")),
+        ("Checkpoint age", "checkpoint age", gauge_used("checkpoint"),
+         gauge_cell("checkpoint", peak_percent)),
+        ("CPU", "CPU use", gauge_used("cpu"),
+         gauge_cell("cpu", lambda values: f"{sum(values) / len(values):.0f}%")),
+        ("Oldest transaction", "age of the oldest transaction", gauge_used("oldest_trx"),
+         gauge_cell("oldest_trx", lambda values: f"{human_count(max(values))} s")),
+        ("History list", "history list length",
+         any(v >= HISTORY_WORTH_SHOWING for row in timeline.rows.values()
+             for v in row.gauges.get("history", [])),
+         gauge_cell("history", lambda values: format_number(max(values)))),
+    ]
+    used = [c for c in columns if c[2]]
+    noted = noted or any(row.spread for row in timeline.rows.values())
+    sampled = {"statements": "statements", "writes": "write statements", "slow": "slow queries",
+               "lock_waits": "row lock waits", "deadlocks": "deadlocks",
+               "refused": "connections refused at max_connections",
+               "aborted": "other failed connection attempts"}
+    zero = [text for key, text in sampled.items() if not counter_used(key)
+            and any(key in row.counters for row in timeline.rows.values())]
+
+    rows = []
+    for moment in times:
+        row = timeline.rows[moment]
+        cells = [cell(row) for _, _, _, cell in used]
+        rows.append([moment.strftime(clock)] + [c if c is not None else "–" for c in cells]
+                    + ([caught(row)] if noted else []))
+
+    duration = window.duration_s
+    own = window.collector_statements / duration if duration and duration > 0 else 0.0
+    lead = (
+        f"One row per {step_text(timeline.step)}, named by when it starts and built from every "
+        "sample. Figures per second are averages over the row; slow queries, lock waits, deadlocks "
+        "and failed connections are counts. Running is the average with the highest in brackets. "
+        "Connected, checkpoint age (as a share of the most InnoDB allows), oldest transaction and "
+        "history list are the highest seen."
+        + (f" The collector's own sampling is included: about {format_number(own)} statements/s "
+           "and one running session." if own else "")
+        + (" Stayed at zero, so not shown: " + ", ".join(zero) + "." if zero else "")
+        + ("" if timeline.exact else " These samples carry no time of their own, so the times are "
+           "approximate.")
+        + ("" if timeline.cpu_exact else " CPU comes from a tool that prints no time, so its "
+           "samples are spread evenly over the window and its times are approximate."))
+    samples = ("once" if timeline.process_samples == 1 else f"{timeline.process_samples} times")
+    if timeline.process_samples and not timeline.sessions_seen:
+        lead += (f" The process list, sampled {samples}, showed no session but the collector's "
+                 "own. Without the PROCESS privilege an account sees only its own sessions.")
+    elif timeline.process_samples and not timeline.statements:
+        lead += f" The process list, sampled {samples}, caught no statement running."
+    elif timeline.process_samples:
+        lead += (
+            f" The last column is what the process list showed, sampled {samples}: statement and "
+            "number of sessions, numbered in the table below. It sees what is "
+            "running at that instant, so it misses short statements, and a statement missing from "
+            "a row may still have run.")
+    result = (
+        render_standouts(timeline, clock)
+        + f'<h3>Timeline</h3><p class="lead">{html.escape(lead)}</p><div class="dense">'
+        + table_html(["Time"] + [c[0] for c in used]
+                     + (["Caught running"] if noted else []), rows) + "</div>")
+
+    if timeline.statements:
+        seen_rows = []
+        for shape in shapes[:TIMELINE_STATEMENTS]:
+            seen = timeline.statements[shape]
+            first, last = seen.first.strftime(moment_clock), seen.last.strftime(moment_clock)
+            seen_rows.append([
+                names[shape], code(short_statement(shape)), html.escape(", ".join(sorted(seen.accounts))),
+                f"{seen.samples} of {timeline.process_samples}", human_count(seen.most_at_once),
+                f"{human_count(seen.longest)} s", first if first == last else f"{first} – {last}"])
+        more = len(shapes) - len(seen_rows)
+        result += (
+            "<h3>Statements caught running</h3>"
+            '<p class="lead">From the process list samples, literal values replaced by ?. The '
+            "collector's own statements and idle sessions are left out."
+            + (f" {more} more kinds of statement are counted as other." if more else "") + "</p>"
+            + table_html(["", "Statement", "Account", "Samples", "Most sessions at once",
+                          "Longest running", "First and last seen"], seen_rows))
+    result += render_statement_loads(timeline, names, clock, env)
+    result += render_table_loads(timeline, clock)
+    result += render_account_sessions(timeline, moment_clock)
+
+    if timeline.open_transactions:
+        rows = []
+        for t in timeline.open_transactions[:15]:
+            doing = []
+            for what, count in sorted(t.doing.items(), key=lambda d: -d[1]):
+                label = what if what == "idle" else (
+                    names.get(what) or code(short_statement(what)))
+                doing.append(f"{label} in {count}")
+            rows.append([
+                t.started.strftime(moment_clock), html.escape(t.account or "?"), html.escape(t.thread),
+                f"{human_count(t.seconds)} s", human_count(t.samples), human_count(t.row_locks),
+                human_count(t.undo_entries), ", ".join(doing) or (
+                    "not in the process list" if t.looked else "no process list sample near it")])
+        result += (
+            "<h3>Transactions held open</h3>"
+            f'<p class="lead">Open for {OPEN_TRANSACTION_S} seconds or more in any of '
+            f"{timeline.transaction_samples} InnoDB status samples. The duration is the longest "
+            "seen: the transaction may have stayed open until just before the next sample. The last "
+            "column is what its session was doing in the process list samples; idle means the "
+            "application had the transaction open and sent nothing.</p>"
+            + table_html(["Started", "Account", "Thread", "Open at least", "Samples", "Row locks",
+                          "Rows changed (undo entries)", "Session was"], rows)
+            + (f'<p class="lead">{len(timeline.open_transactions) - 15} more, shorter ones are '
+               "not listed.</p>" if len(timeline.open_transactions) > 15 else ""))
+    return result
 
 
 def render_query_indicators(env: Env, charts_html: str, window: Window,
@@ -2782,7 +4099,7 @@ def render_query_indicators(env: Env, charts_html: str, window: Window,
 
     pfs = env.var("performance_schema", "OFF")
     if pfs.upper() in ("ON", "1"):
-        digest_html = render_digests(env)
+        digest_html = render_digests(env, window)
     else:
         digest_html = (
             '<p class="unavailable"><strong>Unavailable.</strong> Performance Schema is OFF, so '
@@ -2796,11 +4113,12 @@ def render_query_indicators(env: Env, charts_html: str, window: Window,
         "<h3>Global counters</h3>" + caveat
         + table_html(["Metric", "Total", "Rate (lifetime)", "What it means"], counters)
         + "<h3>Sampled metrics</h3>" + window_quality_note(window, env)
-        + window_activity_note(window, env, charts)
+        + collector_errors_note(window) + window_activity_note(window, env, charts) + render_timeline(window, env)
+        + ("<h3>Charts</h3>" if charts_html and window.timeline else "")
         + (charts_html or '<p class="none">No sampled metrics were provided.</p>')
         + "<h3>Slow query log</h3>"
         + table_html(["Setting", "Value", "What it means"], slow_log)
-        + render_slow_log(env)
+        + render_slow_log(env, window)
         + digest_html
     )
 
@@ -2812,8 +4130,64 @@ def number(value: str | None) -> float:
         return 0.0
 
 
-def short_statement(text: str, limit: int = 220) -> str:
+# Longer statements are cut in the tables and given in full in an appendix.
+STATEMENT_CHARS = 220
+
+
+def short_statement(text: str, limit: int = STATEMENT_CHARS) -> str:
     return text if len(text) <= limit else text[:limit].rstrip() + " …"
+
+
+# The lengths the collector cuts statements to: Performance Schema's text at 120 and
+# 300 characters, the slow log summary's at 400.
+STATEMENT_CUTS = (120, 300, 400)
+CUT = "…"
+
+
+def statement_key(text: str) -> str:
+    """What is left of a statement when the sources' ways of writing it are removed:
+    Performance Schema quotes names, spaces everything out and renames some words.
+    Ends in … when the text was cut short, and only then may it match a longer one."""
+    cut = len(text) in STATEMENT_CUTS or text.rstrip().endswith("...")
+    if text.rstrip().endswith("..."):
+        text = text.rstrip()[:-3]
+    key = re.sub(r"[`\s]", "", text).lower()
+    for written, plain in (("varcharacter", "varchar"), ("system_user", "user")):
+        key = key.replace(written, plain)
+    key = re.sub(r"\((?:\?\+|\?,\.\.\.|\.\.\.|\?(?:,\?)+)\)", "(?)", key)
+    return key + CUT if cut else key
+
+
+def same_statement(a: str, b: str) -> bool:
+    """Whether two keys are one statement, when either may have been cut short."""
+    if a == b:
+        return True
+    short, long = sorted((a, b), key=len)
+    return (short.endswith(CUT) and len(short) >= 80
+            and long.rstrip(CUT).startswith(short[:-1]))
+
+
+def match_statement(key: str, candidates: dict[str, str]) -> str | None:
+    """The one candidate {key: name} that is this statement; None if none or several."""
+    if key in candidates:
+        return candidates[key]
+    found = {name for other, name in candidates.items() if same_statement(key, other)}
+    return found.pop() if len(found) == 1 else None
+
+
+def seen_text(first: str, last: str, window_day: str = "") -> str:
+    """'15:31:28 – 16:21:19', with the date only where it is not the window's."""
+    first, last = first.partition(".")[0], last.partition(".")[0]
+    # Only when both are on that day: "2026-11-06 01:00 – 08:00" would read as one night.
+    if window_day and all(not t or t.startswith(window_day) for t in (first, last)):
+        first, last = first[11:], last[11:]
+    return first if first == last or not last else f"{first} – {last}" if first else last
+
+
+def window_day(window: Window | None) -> str:
+    if window and window.start and window.stop and window.start.date() == window.stop.date():
+        return window.start.strftime("%Y-%m-%d")
+    return ""
 
 
 def format_ms(ms: float) -> str:
@@ -2829,11 +4203,20 @@ COLLECTOR_SAMPLES = (
     "SHOW GLOBAL STATUS", "SHOW ENGINE INNODB STATUS", "SHOW FULL PROCESSLIST",
     "SHOW SLAVE STATUS",
     "SELECT NAME , `subsystem` , `count` , `enabled` FROM `information_schema` . `INNODB_METRICS`",
+    "SELECT `digest` , SCHEMA_NAME , `SUBSTR` ( `digest_text`", "SELECT digest, schema_name, SUBSTR(digest_text",
 )
 
 
+def collector_key(statement: str) -> str:
+    return statement_key(statement).rstrip(CUT).replace("substring(", "substr(")
+
+
+COLLECTOR_KEYS = tuple(collector_key(s) for s in COLLECTOR_SAMPLES)
+
+
 def is_collector_sample(statement: str) -> bool:
-    return statement.strip().startswith(COLLECTOR_SAMPLES)
+    head = statement.lstrip()[:6].upper()
+    return head.startswith(("SHOW", "SELECT")) and collector_key(statement).startswith(COLLECTOR_KEYS)
 
 
 # A derived table or CTE is read by a scan of its temporary result, which sets
@@ -2854,7 +4237,130 @@ def no_index_note(statement: str, no_index: float, calls: float, examined_per_ca
     return f"no index used in {share} of calls"
 
 
-def digest_table(rows: list[dict[str, str]], cron: dict[str, CronJob] | None = None) -> str:
+@dataclass
+class TwoSpeeds:
+    """A statement whose slow calls and quick calls are far apart."""
+    statement: str
+    slow_calls: int
+    slow_ms: float
+    slow_rows: float
+    quick_calls: int
+    # None when the two sources' totals are too close to tell what the quick calls took.
+    quick_ms: float | None
+    quick_rows: float
+    first: str
+    last: str
+
+    @property
+    def rows_ratio(self) -> float:
+        return self.slow_rows / max(self.quick_rows, 1.0)
+
+    @property
+    def reads_more(self) -> bool:
+        return self.rows_ratio >= 10 and self.slow_rows >= 1000
+
+
+def two_speeds(env: Env) -> list[TwoSpeeds]:
+    """Statements with two very different speeds, found by taking the slow log's calls
+    out of Performance Schema's totals. The mean of the two describes neither."""
+    meta = key_values(env.text("slow_log_meta"))
+    start = server_start(env)
+    if start is None or meta.get("bytes_read") != meta.get("file_size"):
+        return []
+    # A log that keeps one slow call in N leaves slow calls among the others.
+    if number(env.var("log_slow_rate_limit")) > 1:
+        return []
+    slow_rows = env.table("slow_log_summary")
+    candidates: dict[str, str] = {}
+    for i, r in enumerate(slow_rows):
+        candidates[statement_key(r.get("statement", ""))] = str(i)
+    found = []
+    digests = {r.get("statement", ""): r for name in
+               ("pfs_statements_by_time", "pfs_statements_by_rows_examined")
+               for r in env.table(name)}
+    for statement, digest in digests.items():
+        index = match_statement(statement_key(statement), candidates)
+        if index is None:
+            continue
+        slow = slow_rows[int(index)]
+        first = parse_timestamp(slow.get("first_seen", "").partition(".")[0])
+        counted_from = parse_timestamp(digest.get("first_seen", "").partition(".")[0])
+        # The log may reach back before the restart, or before the digests were last
+        # emptied; then it holds calls the totals do not. The log has when a call started,
+        # Performance Schema when the first call ended, so allow for the call's length.
+        if (slow.get("schema", "") != digest.get("schema_name", "") or first is None
+                or first < start or (counted_from is not None and first + timedelta_seconds(
+                    number(slow.get("max_s")) + 1) < counted_from)):
+            continue
+        calls, count = number(digest.get("count_star")), number(slow.get("count"))
+        quick = calls - count
+        if count < 3 or quick < 3:
+            continue
+        # The slow log and Performance Schema time a call slightly differently. When the slow
+        # log's total is the larger, nothing is left to measure the quick calls by, and only
+        # the limit is known: each quick call was under it.
+        left_s = number(digest.get("total_s")) - number(slow.get("total_s"))
+        quick_ms = left_s * 1000 / quick if left_s > 0 else None
+        quick_rows = max(0.0, number(digest.get("sum_rows_examined"))
+                         - number(slow.get("avg_rows_examined")) * count) / quick
+        slow_ms = number(slow.get("avg_s")) * 1000
+        bound_ms = quick_ms if quick_ms is not None else number(env.var("long_query_time")) * 1000
+        if bound_ms and slow_ms >= 20 * bound_ms:
+            found.append(TwoSpeeds(statement, int(count), slow_ms,
+                                   number(slow.get("avg_rows_examined")), int(quick), quick_ms,
+                                   quick_rows, slow.get("first_seen", ""), slow.get("last_seen", "")))
+    return sorted(found, key=lambda t: -t.slow_calls * t.slow_ms)
+
+
+def render_two_speeds(env: Env, names: dict[str, str], day: str) -> str:
+    found = two_speeds(env)
+    if not found:
+        return ""
+    limit = f"{number(env.var('long_query_time')):g}"
+    rows = [[statement_cell(t.statement, names),
+             f"{human_count(t.slow_calls)} of {human_count(t.slow_calls + t.quick_calls)}",
+             format_ms(t.slow_ms), format_number(t.slow_rows),
+             format_ms(t.quick_ms) if t.quick_ms is not None else
+             f"under {limit} s each (too little time left over to measure)",
+             # Two sources that round differently: a small remainder can come out below zero.
+             format_number(t.quick_rows) if t.quick_rows else "few",
+             html.escape(seen_text(t.first, t.last, day)),
+             ("The slow calls read far more rows: another execution plan, or values that match far more"
+              if t.reads_more else
+              f"The slow calls read {t.rows_ratio:.1f} times the rows, which explains only part "
+              "of the time: some of it was spent waiting" if t.rows_ratio >= 2 else
+              "The slow calls read no more rows: they waited, for a lock or for their turn")]
+            for t in found]
+    logged = f"over {limit} s"
+    if env.var("log_queries_not_using_indexes").upper() == "ON":
+        logged += ", or using no index"
+    examined = number(env.var("log_slow_min_examined_row_limit") or env.var("min_examined_row_limit"))
+    caveat = ""
+    if examined:
+        logged += f", and examining at least {human_count(examined)} rows"
+        caveat = " Slow calls that examined fewer rows are among the others."
+    if env.var("log_slow_filter") and "full_scan" not in env.var("log_slow_filter"):
+        caveat += (" The log's filter (log_slow_filter) leaves some kinds of slow call out; "
+                   "those are among the others too.")
+    return (
+        "<h3>Statements with two speeds</h3>"
+        f'<p class="lead">The calls in the slow log ({html.escape(logged)}) against all the others, '
+        "which are Performance Schema's totals without them. The mean in the tables around this "
+        "one describes neither group. First and last are when a slow call started. A statement "
+        "whose calls were nearly all slow, or nearly all quick, is not here: it has one speed."
+        + html.escape(caveat) + "</p>"
+        + table_html(["Statement", "Slow calls", "Mean, slow", "Rows examined, slow", "Mean, others",
+                      "Rows examined, others", "Slow first and last", "What differs"], rows))
+
+
+def statement_cell(statement: str, names: dict[str, str]) -> str:
+    """The statement, with the number it has in the timeline if it was caught there."""
+    name = match_statement(statement_key(statement), names)
+    return (f"{name} " if name else "") + code(short_statement(statement))
+
+
+def digest_table(rows: list[dict[str, str]], cron: dict[str, CronJob] | None = None,
+                 names: dict[str, str] | None = None, day: str = "") -> str:
     """Statement digests with time, rows examined against rows sent, and what went wrong."""
     out = []
     for r in rows:
@@ -2887,19 +4393,26 @@ def digest_table(rows: list[dict[str, str]], cron: dict[str, CronJob] | None = N
         affected = number(r.get("sum_rows_affected"))
         if affected:
             notes.append(f"{format_number(affected / calls)} rows changed per call")
+        longest = pfs_max_ms(r)
+        if longest is None:
+            notes.append("Max not shown: Performance Schema's timer wrapped for one call and "
+                         "recorded 18,446,744 s (2^64 picoseconds), which is not a real time")
         out.append([
-            html.escape(r.get("schema_name", "")), code(short_statement(r.get("statement", ""))),
+            html.escape(r.get("schema_name", "")), statement_cell(statement, names or {}),
             human_count(calls), f"{number(r.get('total_s')):,.1f} s",
-            format_ms(number(r.get("avg_ms"))), format_ms(number(r.get("max_ms"))),
+            format_ms(number(r.get("avg_ms"))), format_ms(longest) if longest is not None else "–",
             format_number(number(r.get("sum_rows_examined")) / calls),
             format_number(number(r.get("sum_rows_sent")) / calls),
+            html.escape(seen_text(r.get("first_seen", ""), r.get("last_seen", ""), day)),
             html.escape("; ".join(notes))])
     return table_html(["Schema", "Statement", "Calls", "Total time", "Mean", "Max",
-                       "Rows examined / call", "Rows sent / call", "Notes"], out,
+                       "Rows examined / call", "Rows sent / call", "First and last seen", "Notes"], out,
                       "Performance Schema recorded no statements.")
 
 
-def render_digests(env: Env) -> str:
+def render_digests(env: Env, window: Window) -> str:
+    names = {statement_key(q): name for q, name in statement_names(window.timeline).items()}
+    day = window_day(window)
     uptime = html.escape(human_uptime(env.num("Uptime")))
     tmp_rows = [[html.escape(r.get("schema_name", "")), code(r.get("statement", "")),
                  human_count(number(r.get("count_star"))),
@@ -2930,12 +4443,20 @@ def render_digests(env: Env) -> str:
     lead = (
         '<p class="lead">Cumulative since the server started (' + uptime + ") or since the digest "
         "table was last truncated, so not limited to the metrics window. Rows examined far above "
-        "rows sent means rows read and thrown away: usually a missing index or a scan.</p>")
+        "rows sent means rows read and thrown away: usually a missing index or a scan."
+        + (" S1, S2 and so on are the statements caught running, as numbered in the timeline."
+           if names else "")
+        + (" Performance Schema rewrites some words in its statement text: a column named user "
+           "shows as SYSTEM_USER, and VARCHAR as VARCHARACTER."
+           if any(w in r.get("statement", "") for r in by_time[:15] + by_rows
+                  for w in ("SYSTEM_USER", "VARCHARACTER")) else "") + "</p>")
     return (
-        "<h3>Statements by total time</h3>" + lead + digest_table(by_time[:15], cron)
+        "<h3>Statements by total time</h3>" + lead + prepared_note(env)
+        + digest_table(by_time[:15], cron, names, day)
+        + render_two_speeds(env, names, day)
         + ("<h3>Statements examining the most rows</h3>"
            '<p class="lead">Not in the list above, but reading the most rows.</p>'
-           + digest_table(by_rows, cron) if by_rows else "")
+           + digest_table(by_rows, cron, names, day) if by_rows else "")
         + "<h3>Statements creating temporary tables on disk</h3>" + tmp_html)
 
 
@@ -2948,7 +4469,7 @@ def key_values(text: str) -> dict[str, str]:
     return values
 
 
-def render_slow_log(env: Env) -> str:
+def render_slow_log(env: Env, window: Window) -> str:
     """The slow log summarised by statement shape, when the collector could read it."""
     meta = key_values(env.text("slow_log_meta"))
     slow = env.num("Slow_queries")
@@ -2970,13 +4491,15 @@ def render_slow_log(env: Env) -> str:
             return ""
         return ('<p class="unavailable"><strong>Slow log not summarised.</strong> '
                 + html.escape(why[:300]) + "</p>")
-    rows = [[html.escape(r.get("schema", "")), code(short_statement(r.get("statement", ""))),
+    names = {statement_key(q): name for q, name in statement_names(window.timeline).items()}
+    day = window_day(window)
+    rows = [[html.escape(r.get("schema", "")), statement_cell(r.get("statement", ""), names),
              human_count(number(r.get("count"))), f"{number(r.get('total_s')):,.1f} s",
              f"{number(r.get('avg_s')):.2f} s", f"{number(r.get('max_s')):.2f} s",
              f"{format_number(number(r.get('avg_rows_examined')))} / "
              f"{format_number(number(r.get('max_rows_examined')))}",
              format_number(number(r.get("avg_rows_sent"))),
-             html.escape(r.get("last_seen", ""))]
+             html.escape(seen_text(r.get("first_seen", ""), r.get("last_seen", ""), day))]
             for r in env.table("slow_log_summary")]
     source = meta.get("source", "")
     partial = ""
@@ -2989,11 +4512,12 @@ def render_slow_log(env: Env) -> str:
         + (f", {html.escape(meta.get('first', ''))} to {html.escape(meta.get('last', ''))}"
            if meta.get("first") else "")
         + f", grouped by statement shape with literals replaced by {code('?')}, ranked by total "
-        "time. The log keeps every slow statement since it was created or rotated, not only the "
-        f"metrics window.{partial}</p>")
+        "time. First and last are when a slow call started, so a statement that only ran in one "
+        "stretch shows when that was. The log keeps every slow statement since it was created or "
+        f"rotated, not only the metrics window.{partial}</p>")
     return (lead + table_html(
         ["Schema", "Statement", "Count", "Total", "Mean", "Max",
-         "Rows examined (mean / max)", "Rows sent (mean)", "Last seen"], rows,
+         "Rows examined (mean / max)", "Rows sent (mean)", "First and last"], rows,
         "The slow log holds no entries."))
 
 
@@ -3005,7 +4529,7 @@ def window_activity(charts: list[Chart]) -> dict[str, float] | None:
         for name, values in chart.series.items():
             if name != "Questions":
                 continue
-            return series_stats(values)
+            return chart.stats.get(name) or series_stats(values)
     return None
 
 
@@ -3069,6 +4593,43 @@ def window_activity_note(window: Window, env: Env, charts: list[Chart]) -> str:
     )
 
 
+# What a reader loses when a stream could not be sampled.
+STREAM_LOSS = {
+    "vmstat": "the CPU, memory and process charts, and the timeline's CPU column",
+    "mpstat": "CPU per core",
+    "iostat": "disk throughput and wait times",
+    "diskstats": "disk reads and writes from the kernel",
+    "statements": "statements over time (Performance Schema may be off)",
+    "processlist": "what was running at each sample",
+    "innodb_status": "deadlocks and the InnoDB status samples",
+    "global_status": "every counter-based chart and the timeline",
+    "innodb_metrics": "the InnoDB metrics charts",
+}
+
+
+def collector_errors_note(window: Window) -> str:
+    """Say what the collector could not sample, so a missing chart is not read as a quiet one."""
+    if not window.collector_errors:
+        return ""
+    items, missing_tools = [], False
+    for line in window.collector_errors[:8]:
+        stream = line.split(":", 1)[0].strip()
+        key = stream.split(".", 1)[0]
+        loss = STREAM_LOSS.get(key)
+        missing_tools |= "executable file not found" in line
+        items.append(f"<li>{html.escape(line[:200])}"
+                     + (f" — so this report is without {html.escape(loss)}." if loss else "") + "</li>")
+    more = len(window.collector_errors) - 8
+    return (
+        '<div class="caveat"><strong>The collector could not sample everything.</strong> '
+        "A chart or column missing below for this reason says nothing about the server."
+        f"<ul>{''.join(items)}</ul>"
+        + (f"<p>And {more} more in collector-errors.log.</p>" if more > 0 else "")
+        + ("<p>On the database host, the tools come from the sysstat package (mpstat, iostat) "
+           "and procps (vmstat). Install them and collect again.</p>" if missing_tools else "")
+        + "</div>")
+
+
 def window_quality_note(window: Window, env: Env) -> str:
     """State plainly what the collection window can and cannot support."""
     duration = window.duration_s
@@ -3126,8 +4687,23 @@ def render_schema(env: Env) -> str:
     nopk = [[html.escape(r.get("table_schema", "")), code(r.get("table_name", "")),
              human_count(float(r.get("table_rows", 0) or 0))]
             for r in env.table("tables_without_primarykey")]
+    digests = digest_rows(env)
+
+    def scans_naming(table: str) -> str:
+        """How many digests that name the table used no index, so a reader can tell a
+        table only ever read by its key from one that is scanned."""
+        if not digests:
+            return "–"
+        name = re.compile(r"(?<![\w$`])`?" + re.escape(table) + r"`?(?![\w$`])", re.I)
+        naming = [d for d in digests if name.search(d.get("statement", ""))]
+        scanned = [d for d in naming if number(d.get("sum_no_index_used"))]
+        if not naming:
+            return "none in the lists"
+        return f"{len(scanned)} of {len(naming)}"
+
     nosec = [[html.escape(r.get("table_schema", "")), code(r.get("table_name", "")),
-              human_count(float(r.get("table_rows", 0) or 0)), r.get("size_mb", "")]
+              human_count(float(r.get("table_rows", 0) or 0)), r.get("size_mb", ""),
+              scans_naming(r.get("table_name", ""))]
              for r in env.table("tables_without_secondary_index")]
 
     measured = []
@@ -3188,15 +4764,24 @@ def render_schema(env: Env) -> str:
         + "<h3>Storage engines</h3>"
         + table_html(["Engine", "Tables", "Total (GB)"], engines)
         + "<h3>Largest tables</h3>"
+        + ('<p class="lead">A dash under Rows, Data or Index: information_schema did not list the '
+           "table among its ten largest, because its own estimate was smaller. The files on disk "
+           "are measured, so a table that is large on disk and missing there has a stale "
+           "estimate or data stored where information_schema does not count it.</p>"
+           if any(row[2] == "–" for row in top) and usage else "")
         + table_html(top_headers, top)
         + "<h3>Tables without a primary key</h3>"
         + '<p class="lead">InnoDB clusters rows on the primary key. Without one it creates a hidden '
           "6-byte row ID that is shared across all such tables, which becomes a write contention point.</p>"
         + table_html(["Database", "Table", "Rows"], nopk, "No InnoDB tables are missing a primary key.")
         + "<h3>Tables with no secondary index</h3>"
-        + '<p class="lead">Tables over 10,000 rows carrying only a primary key. Any query filtering on '
-          "another column scans the whole table.</p>"
-        + table_html(["Database", "Table", "Rows", "Size (MB)"], nosec,
+        + '<p class="lead">Tables over 10,000 rows carrying only a primary key. That is fine '
+          "when every query finds its rows by the key; a query filtering on another column "
+          "scans the whole table. The last column counts the statements in Performance Schema's "
+          "top lists that name the table, and how many of them used no index (on this table or "
+          "another in the same statement).</p>"
+        + table_html(["Database", "Table", "Rows", "Size (MB)", "Statements naming it: no index"],
+                     nosec,
                      "Every large table has at least one secondary index.")
         + "<h3>Redundant indexes</h3>"
         + '<p class="lead">Indexes whose columns are the leading columns of another index of the '
@@ -3240,8 +4825,8 @@ def largest_tables(top_rows: list[dict[str, str]], usage: DiskUsage) -> tuple[li
                 parts.append(f"{int(disk['partitions'])} partitions")
         rows.append([
             code(f"{schema}.{table}"), html.escape(r.get("engine", "")),
-            human_count(float(r["table_rows"])) if is_number(r.get("table_rows", "")) else "",
-            r.get("data_gb", ""), r.get("index_gb", ""),
+            human_count(float(r["table_rows"])) if is_number(r.get("table_rows", "")) else "–",
+            r.get("data_gb", "") or "–", r.get("index_gb", "") or "–",
             f"{disk['bytes'] / gb:.2f}" if disk else "", html.escape(", ".join(parts))])
     return ["Table", "Engine", "Rows", "Data (GB)", "Index (GB)", "On disk (GB)", "Of which"], rows
 
@@ -3339,6 +4924,160 @@ def legacy_charset_tables(env: Env) -> list[dict]:
                     + ", ".join(names[:8]) + (f" and {len(names) - 8} more" if len(names) > 8 else "")})
             table = ""
     return found
+
+
+# Definitions and full statements are for looking things up, so they are capped.
+DEFINITIONS_MAX = 25
+DEFINITION_CHARS = 6000
+FULL_STATEMENT_CHARS = 3000
+
+
+def table_definitions(env: Env) -> dict[tuple[str, str], str]:
+    """(schema, table) to its CREATE TABLE statement, for the users' own schemas."""
+    if env.root is None:
+        return {}
+    try:
+        ddl = (env.root / "mariadb_schema").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    found: dict[tuple[str, str], str] = {}
+    schema, name, lines = "", "", []
+    for line in ddl.splitlines():
+        if line.startswith("USE `"):
+            schema = line[5:].rstrip(";").rstrip("`").replace("``", "`")
+            continue
+        start = re.match(r"CREATE TABLE `((?:[^`]|``)+)` \($", line)
+        if start:
+            name, lines = start.group(1).replace("``", "`"), []
+        if not name:
+            continue
+        lines.append(line)
+        if line.endswith(";"):
+            if schema not in SYSTEM_SCHEMAS:
+                found[(schema, name)] = "\n".join(lines)
+            name = ""
+    return found
+
+
+def statements_reported(env: Env, window: Window) -> list[str]:
+    """Every statement the report shows, the heaviest first."""
+    timeline = window.timeline
+    return (
+        [r.get("statement", "") for r in env.table("pfs_statements_by_time")[:15]
+         if not is_collector_sample(r.get("statement", ""))]
+        + [r.get("statement", "") for r in env.table("slow_log_summary")]
+        + list(statement_names(timeline))
+        + [r.get("statement", "") for r in env.table("pfs_statements_by_rows_examined")[:8]]
+        + [t.statement for t in two_speeds(env)]
+        + ([q.statement for q in timeline.loads[:LOADS_MAX + 10]] if timeline else [])
+        + [t.statement for d in window.deadlocks for t in d.transactions]
+        + ([what for t in timeline.open_transactions[:15] for what in t.doing if what != "idle"]
+           if timeline else []))
+
+
+_TRIGGER = re.compile(
+    r"CREATE\b[^;]*?\bTRIGGER\s+(?:`(?:[^`]|``)+`|[\w$]+)\s+(?:BEFORE|AFTER)\s+(?:INSERT|UPDATE|DELETE)"
+    r"\s+ON\s+(?:(?:`((?:[^`]|``)+)`|([\w$]+))\s*\.\s*)?(?:`((?:[^`]|``)+)`|([\w$]+))", re.I)
+
+
+def schema_triggers(env: Env) -> dict[tuple[str, str], list[str]]:
+    """Each table's triggers, as the schema dump has them. A column change on a table can
+    break the trigger that copies it, so they belong next to the definition."""
+    found: dict[tuple[str, str], list[str]] = {}
+    schema = ""
+    for block in re.split(r"\n\s*\n", env.text("mariadb_schema")):
+        current = re.search(r"Current Database: `((?:[^`]|``)+)`", block)
+        if current:
+            schema = current.group(1).replace("``", "`")
+        match = _TRIGGER.search(block)
+        if not match:
+            continue
+        owner = (match.group(1) or match.group(2) or schema).replace("``", "`")
+        table = (match.group(3) or match.group(4) or "").replace("``", "`")
+        text = "\n".join(line for line in block.splitlines() if not line.startswith("--")).strip()
+        found.setdefault((owner, table), []).append(text)
+    return found
+
+
+def render_definitions(env: Env, window: Window) -> str:
+    """SHOW CREATE TABLE for the tables the report has something to say about: advice on
+    an index or a column type needs the definition."""
+    definitions = table_definitions(env)
+    if not definitions:
+        return '<p class="none">No table definitions were collected.</p>'
+    by_name: dict[str, list[tuple[str, str]]] = {}
+    for key in definitions:
+        by_name.setdefault(key[1], []).append(key)
+    wanted: list[tuple[str, str]] = []
+    name = r"(?:`((?:[^`]|``)+)`|([\w$]+))"
+    for statement in statements_reported(env, window):
+        for found in re.finditer(name + r"\s*\.\s*" + name, statement):
+            schema = (found.group(1) or found.group(2) or "").replace("``", "`")
+            table = (found.group(3) or found.group(4) or "").replace("``", "`")
+            if (schema, table) in definitions:
+                wanted.append((schema, table))
+        for found in re.finditer(name, statement):
+            keys = by_name.get((found.group(1) or found.group(2) or "").replace("``", "`"), [])
+            # The same name in many schemas: without the schema, no way to tell which.
+            if len(keys) <= 3:
+                wanted.extend(keys)
+    for r in env.table("mariadb_autoincrement_fill"):
+        limit = integer_column_max(r.get("data_type", ""), r.get("column_type", "").lower())
+        if limit and number(r.get("auto_increment")) / limit >= 0.5:
+            wanted.append((r.get("table_schema", ""), r.get("table_name", "")))
+    wanted.extend((r["schema"], r["table"]) for r in redundant_indexes(env))
+    wanted.extend((r.get("table_schema", ""), r.get("table_name", ""))
+                  for r in env.table("tables_without_primarykey"))
+    for r in env.table("mariadb_trigger_files"):
+        # The trigger's own table, and those whose names say they belong to it.
+        schema, table = r.get("trigger_schema", ""), r.get("event_object_table", "")
+        wanted.extend(key for key in definitions if key[0] == schema and key[1].startswith(table))
+    chosen = [key for key in dict.fromkeys(wanted) if key in definitions]
+    if not chosen:
+        return '<p class="none">No table is named by a statement or a finding in this report.</p>'
+    triggers = schema_triggers(env)
+    out = []
+    for key in chosen[:DEFINITIONS_MAX]:
+        text = definitions[key]
+        if len(text) > DEFINITION_CHARS:
+            text = text[:DEFINITION_CHARS].rstrip() + "\n… cut short"
+        for trigger in triggers.get(key, []):
+            text += "\n\n" + trigger
+        out.append(f"<h3>{html.escape('.'.join(key))}</h3><pre>{html.escape(text)}</pre>")
+    left = len(definitions) - min(len(chosen), DEFINITIONS_MAX)
+    return (
+        '<p class="lead">Tables named by a statement or a finding in this report, each with its '
+        "triggers"
+        + (f"; {human_count(left)} others are in the collector output as {code('mariadb_schema')}"
+           if left else "") + ".</p>" + "".join(out))
+
+
+def render_full_statements(env: Env, window: Window) -> str:
+    """The statements the tables cut short, at the greatest length any source kept."""
+    texts: dict[str, str] = {}
+    for statement in statements_reported(env, window):
+        key = statement_key(statement)
+        match = next((k for k in texts if same_statement(k, key)), None)
+        if match is None:
+            texts[key] = statement
+        elif len(key) > len(match):
+            # The same place in the list, with the longer text.
+            texts = {key if k == match else k: statement if k == match else t
+                     for k, t in texts.items()}
+    names = {statement_key(q): name for q, name in statement_names(window.timeline).items()}
+    cut = [(match_statement(key, names), text) for key, text in texts.items()
+           if len(text) > STATEMENT_CHARS]
+    if not cut:
+        return '<p class="none">No statement in the report\'s tables was cut short.</p>'
+    out = []
+    for name, text in sorted(cut, key=lambda c: (c[0] is None, int(c[0][1:]) if c[0] else 0)):
+        shown = text if len(text) <= FULL_STATEMENT_CHARS else text[:FULL_STATEMENT_CHARS] + " …"
+        out.append(f"<h3>{html.escape(name or short_statement(text, 60))}</h3>"
+                   + f"<pre class=\"wrap\">{html.escape(shown)}</pre>")
+    return (
+        '<p class="lead">Literal values replaced by ?. Performance Schema and the slow log summary '
+        "keep only the first few hundred characters; a statement caught running is complete.</p>"
+        + "".join(out))
 
 
 # Largest signed value of each integer type; unsigned doubles it and adds one.
@@ -3468,7 +5207,13 @@ def security_findings(env: Env) -> list[tuple[str, str]]:
                          + (reach if powerful and remote else "")))
 
     if env.var("require_secure_transport", "OFF").upper() in ("OFF", "0"):
-        findings.append(("MEDIUM", f"{code('require_secure_transport')} is OFF — clients may connect unencrypted."))
+        if exposed:
+            findings.append(("MEDIUM", f"{code('require_secure_transport')} is OFF — clients may "
+                                       "connect unencrypted."))
+        else:
+            findings.append(("LOW", f"{code('require_secure_transport')} is OFF, but the server is "
+                                    f"{html.escape(exposure_text)}, so unencrypted traffic stays on "
+                                    "this machine. It matters if the server is opened to the network."))
 
     if env.var("local_infile", "OFF").upper() in ("ON", "1"):
         findings.append(("LOW", f"{code('local_infile')} is ON — clients can load local files into the server."))
@@ -3795,8 +5540,9 @@ def render_raw_config(env: Env) -> str:
         rows.append([code(key), shown])
     return (
         table_html(["Variable", "Value"], rows, "No configuration variables were collected.")
-        + f'<p class="lead">{len(env.variables)} variables were collected in total; the full set is in '
-          f'the collector output as {code("mariadb_variables")}.</p>'
+        + f'<p class="lead">A selection: {len(env.variables)} variables were collected, and one that is '
+          f'not listed here may still exist on this server. The full set is in the collector output '
+          f'as {code("mariadb_variables")}.</p>'
     )
 
 
@@ -3867,6 +5613,43 @@ def load_annotations(path: Path | None) -> list[dict[str, str]]:
     return kept
 
 
+def annotation_html(body: str) -> str:
+    """An annotation's text as HTML. A little Markdown works, so that commands and steps
+    are readable: `code`, **bold**, *italics*, lines starting "- " or "1. ", and ``` blocks.
+
+    Everything is escaped first, so a note can still not add markup of its own."""
+    def inline(text: str) -> str:
+        parts = re.split(r"(`[^`\n]+`)", text)
+        codes = [code(part[1:-1]) for part in parts[1::2]]
+        # Code stands in as \x00N\x00 while bold is found, so bold may hold code.
+        joined = "".join(html.escape(part.replace("\x00", "")) if i % 2 == 0 else f"\x00{i // 2}\x00"
+                         for i, part in enumerate(parts))
+        joined = re.sub(r"\*\*(\S(?:.*?\S)?)\*\*", r"<strong>\1</strong>", joined)
+        # *Italics*, as the skill names report sections, but not the * of arithmetic or a
+        # SELECT *: the star must touch a letter on the inside and nothing word-like outside.
+        joined = re.sub(r"(?<![\w*])\*(?=[A-Za-z])([^*\n]*?[\w.)?!])\*(?![\w*])", r"<em>\1</em>", joined)
+        return re.sub(r"\x00(\d+)\x00", lambda m: codes[int(m.group(1))], joined)
+
+    # ```SET x=1;``` on one line is code within the text, not the start of a block.
+    body = re.sub(r"(?m)^([ \t]*)```([^`\n]+)```[ \t]*$", r"\1`\2`", body)
+    out: list[str] = []
+    for i, block in enumerate(re.split(r"(?m)^[ \t]*```[^\n]*\n?", body)):
+        if i % 2:
+            out.append(f'<pre class="wrap">{html.escape(block.rstrip())}</pre>')
+            continue
+        for paragraph in re.split(r"\n\s*\n", block):
+            # Runs of lines that belong together: each list item starts a new one.
+            runs: list[tuple[bool, list[str]]] = []
+            for line in paragraph.strip().splitlines():
+                starts_item = re.match(r"\s*(?:[-*]|\d+[.)])\s+\S", line) is not None
+                if starts_item or not runs:
+                    runs.append((starts_item, []))
+                runs[-1][1].append(inline(re.sub(r"^[-*]\s+", "• ", line.strip())))
+            for is_item, lines in runs:
+                out.append(('<p class="item">' if is_item else "<p>") + "<br>".join(lines) + "</p>")
+    return "".join(out)
+
+
 def render_annotations(annotations: list[dict[str, str]], anchor: str) -> str:
     out = []
     for note in annotations:
@@ -3878,10 +5661,7 @@ def render_annotations(annotations: list[dict[str, str]], anchor: str) -> str:
         author = note.get("author", "Claude" if kind == "ai" else "")
         stamp = note.get("timestamp", "")
         meta = " · ".join(x for x in (label, author, stamp) if x)
-        body = note.get("body", "")
-        paragraphs = "".join(
-            f"<p>{html.escape(p.strip())}</p>" for p in body.split("\n\n") if p.strip()
-        )
+        paragraphs = annotation_html(note.get("body", ""))
         title = note.get("title", "")
         heading = f"<h4>{html.escape(title)}</h4>" if title else ""
         out.append(
@@ -4032,8 +5812,10 @@ def render_chart(chart: Chart, idx: int) -> str:
 """
 
 
-def series_stats(values: list[float | None]) -> dict[str, float] | None:
-    """Summarise one series. Returns None if the series holds no numbers."""
+def series_stats(values: list[float | None],
+                 times: list[datetime | None] | None = None) -> dict | None:
+    """Summarise one series, with the time of its maximum when the samples have times.
+    Returns None if the series holds no numbers."""
     numbers = [v for v in values if v is not None]
     if not numbers:
         return None
@@ -4048,6 +5830,7 @@ def series_stats(values: list[float | None]) -> dict[str, float] | None:
         "first": numbers[0],
         "last": numbers[-1],
         "points": float(len(numbers)),
+        "max_at": next((t for v, t in zip(values, times or []) if v == ordered[-1]), None),
     }
 
 
@@ -4059,21 +5842,24 @@ def chart_text(chart: Chart) -> str:
     nothing but lifetime counters — the snapshot this tool exists to avoid.
     """
     rows = []
+    known = [t for t in chart.times if t is not None]
+    clock = "%H:%M:%S" if not known or known[0].date() == known[-1].date() else "%Y-%m-%d %H:%M:%S"
     for name, values in chart.series.items():
-        stats = series_stats(values)
+        stats = chart.stats.get(name) or series_stats(values, chart.times)
         if stats is None:
             continue
+        max_at = stats.get("max_at")
         rows.append(
             f"{name} | {format_number(stats['min'])} | {format_number(stats['mean'])} | "
             f"{format_number(stats['p95'])} | {format_number(stats['max'])} | "
-            f"{format_number(stats['last'])}"
+            f"{max_at.strftime(clock) if max_at else '-'} | {format_number(stats['last'])}"
         )
     if not rows:
         return "[chart: no numeric samples]"
     approx = " (approximate time)" if chart.time_source == TIME_EVEN else ""
     header = (
         f"[chart: {chart.title} — {chart.unit}{approx}]\n"
-        "Series | Min | Mean | p95 | Max | Last"
+        "Series | Min | Mean | p95 | Max | Max at | Last"
     )
     return header + "\n" + "\n".join(rows)
 
@@ -4095,6 +5881,11 @@ def html_to_text(document: str, charts: list[Chart] | None = None) -> str:
         return chart_text(pending.pop(0))
 
     text = re.sub(r"<svg.*?</svg>", chart_block, text, flags=re.S)
+    # The chart's numbers name each series already; its colour key would run them together.
+    text = re.sub(r'<div class="legend">.*?</div>', "", text, flags=re.S)
+    # The theme toggle is a control, not content.
+    text = re.sub(r"<button[^>]*>.*?</button>", "", text, flags=re.S)
+    text = text.replace('</span><span class="prov-attr">', " · ")
     text = re.sub(r"<h1[^>]*>", "\n\n# ", text)
     text = re.sub(r"<h2[^>]*>", "\n\n## ", text)
     text = re.sub(r"<h3[^>]*>", "\n\n### ", text)
@@ -4106,6 +5897,7 @@ def html_to_text(document: str, charts: list[Chart] | None = None) -> str:
     text = html.unescape(text)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r" *\| *\n", "\n", text)
+    text = re.sub(r"(?m)^[ \t]+$", "", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip() + "\n"
 

@@ -1,0 +1,574 @@
+"""Tests for the report generator. Standard library only:
+
+    python3 -m unittest discover collector/tests
+"""
+
+import gzip
+import importlib.util
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "mariadb-report.py"
+spec = importlib.util.spec_from_file_location("mariadb_report", SCRIPT)
+report = importlib.util.module_from_spec(spec)
+sys.modules["mariadb_report"] = report
+spec.loader.exec_module(report)
+
+START = datetime(2026, 12, 14, 15, 20, 0)
+RECENT = ("SELECT e.page_id, w.title, e.user FROM edit_log e JOIN wiki_page w "
+          "ON w.page_id = e.page_id ORDER BY e.id DESC LIMIT ?")
+RECENT_DIGEST = ("SELECT `e` . `page_id` , `w` . `title` , `e` . SYSTEM_USER FROM `edit_log` `e` "
+                 "JOIN `wiki_page` `w` ON `w` . `page_id` = `e` . `page_id` ORDER BY `e` . `id` "
+                 "DESC LIMIT ? ")
+
+
+def stamp(moment):
+    return moment.strftime("#TS %Y-%m-%d_%H-%M-%S\n")
+
+
+def tsv(columns, rows):
+    return "-----query=====\n" + "\n".join("\t".join(map(str, r)) for r in [columns, *rows]) + "\n"
+
+
+class Collection:
+    """A small collection on disk: ten minutes of samples and a few environment files."""
+
+    def __init__(self, root, minutes=10):
+        self.root = Path(root)
+        self.minutes = minutes
+        self.metrics = self.root / "db_metrics_2026-12-14_15-20-00"
+        self.env = self.root / "db_environment_2026-12-14"
+        self.metrics.mkdir(parents=True)
+        self.env.mkdir()
+        stop = START + timedelta(minutes=minutes)
+        for folder in (self.metrics, self.env):
+            (folder / "collection_start").write_text(START.strftime("%Y-%m-%d_%H-%M-%S"))
+            (folder / "collection_stop").write_text(stop.strftime("%Y-%m-%d_%H-%M-%S"))
+        (self.env / "mariadb_variables").write_text(tsv(
+            ["Variable_name", "Value"],
+            [["version", "11.8.10-MariaDB"], ["performance_schema", "ON"],
+             ["long_query_time", "0.500000"], ["max_connections", "80"]]))
+        (self.env / "mariadb_global_status").write_text(tsv(
+            ["Variable_name", "Value"], [["Uptime", "700"], ["Questions", "60000"]]))
+        (self.env / "mariadb_collect_start").write_text(stop.strftime("%Y-%m-%d_%H-%M-%S"))
+
+    def status(self, sample):
+        """`sample(second)` gives the counters; None leaves the second out."""
+        with gzip.open(self.metrics / "global_status.out.gz", "wt") as f:
+            for second in range(0, self.minutes * 60 + 1, 5):
+                values = sample(second)
+                if values is not None:
+                    f.write(stamp(START + timedelta(seconds=second)))
+                    f.write("".join(f"{k}\t{v}\n" for k, v in values.items()))
+
+    def processlist(self, sessions):
+        """`sessions(minute)` gives (id, user, host, command, time, state, info) rows."""
+        with gzip.open(self.metrics / "processlist.out.gz", "wt") as f:
+            for minute in range(self.minutes):
+                f.write(stamp(START + timedelta(minutes=minute, seconds=1)))
+                for i, row in enumerate(sessions(minute), 1):
+                    f.write(f"*************************** {i}. row ***************************\n")
+                    for name, value in zip(("Id", "User", "Host", "Command", "Time", "State",
+                                            "Info"), row):
+                        f.write(f"{name:>8}: {value}\n")
+                    f.write("Progress: 0.000\n")
+
+    def statements(self, rows):
+        """`rows(minute)` gives (digest, statement, calls, total ms, seconds since first call)."""
+        with gzip.open(self.metrics / "statements.out.gz", "wt") as f:
+            for minute in range(self.minutes + 1):
+                f.write(stamp(START + timedelta(minutes=minute)))
+                f.write("digest\tschema_name\tstatement\tcount_star\ttotal_ms\tage_s\n")
+                for digest, statement, calls, ms, age in rows(minute):
+                    f.write(f"{digest}\tapp\t{statement}\t{calls}\t{ms}\t{age}\n")
+
+    def innodb_status(self, transactions):
+        """`transactions(minute)` gives (thread id, seconds open, words after the query id)."""
+        with gzip.open(self.metrics / "innodb_status.out.gz", "wt") as f:
+            for minute in range(self.minutes):
+                f.write(stamp(START + timedelta(minutes=minute, seconds=1)))
+                f.write("------------\nTRANSACTIONS\n------------\n")
+                for thread, seconds, words in transactions(minute):
+                    f.write(f"---TRANSACTION 42{thread}, ACTIVE {seconds} sec\n"
+                            "2 lock struct(s), heap size 1128, 1 row lock(s), undo log entries 1\n"
+                            f"MariaDB thread id {thread}, OS thread handle 1, query id 9 {words}\n")
+
+    def speeds(self, slow_calls=2000, slow_rows=1_800_000, first="2026-12-14 15:25:00",
+               bytes_read=1000, digest_s=None, max_ms=20000):
+        """The recent-changes statement: 2,000 slow calls of 10 s and 1,000 quick of 4 ms."""
+        examined = slow_calls * slow_rows + 1000 * 100
+        (self.env / "pfs_statements_by_time").write_text(tsv(
+            ["schema_name", "statement", "count_star", "total_s", "avg_ms", "max_ms",
+             "sum_rows_examined", "sum_rows_sent", "first_seen", "last_seen"],
+            [["app", RECENT_DIGEST, slow_calls + 1000,
+              slow_calls * 10 + 4 if digest_s is None else digest_s, 6668, max_ms, examined,
+              50, "2026-12-14 15:20:01", "2026-12-14 15:29:59"]]))
+        (self.env / "slow_log_summary").write_text(tsv(
+            ["schema", "statement", "count", "total_s", "avg_s", "max_s", "avg_rows_examined",
+             "max_rows_examined", "avg_rows_sent", "first_seen", "last_seen"],
+            [["app", RECENT, slow_calls, slow_calls * 10, 10, 20, slow_rows, slow_rows, 50, first,
+              "2026-12-14 15:29:00"]]))
+        (self.env / "slow_log_meta").write_text(
+            f"source\t/var/log/slow.log\nentries\t{slow_calls}\nbytes_read\t{bytes_read}\n"
+            "file_size\t1000\n")
+
+    def render(self, *options):
+        out = self.root / "report.html"
+        argv, sys.argv = sys.argv, [str(SCRIPT), str(self.root), "--text", "-o", str(out), *options]
+        try:
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                report.main()
+        finally:
+            sys.argv = argv
+        return out.read_text(), out.with_suffix(".txt").read_text()
+
+    def timeline(self):
+        window = report.read_window(self.metrics)
+        report.build_charts(self.metrics, window, 900)
+        return window.timeline
+
+
+class WithCollection(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.collection = Collection(folder.name)
+
+
+def steady(second, rate=100):
+    return {"Uptime": 100 + second, "Questions": rate * second, "Com_select": rate * second // 2,
+            "Threads_running": 3, "Threads_connected": 10, "Connections": second // 5,
+            "Connection_errors_max_connections": 0, "Aborted_connects": 0}
+
+
+class Timeline(WithCollection):
+    def at(self, timeline, minute, second=0):
+        return timeline.rows[START + timedelta(minutes=minute, seconds=second)]
+
+    def test_rates_use_the_time_between_samples(self):
+        # Every third sample is missing: the rate must not change.
+        self.collection.status(lambda s: None if s % 15 == 5 else steady(s))
+        timeline = self.collection.timeline()
+        self.assertEqual(timeline.step, 30)
+        self.assertAlmostEqual(report.step_value(self.at(timeline, 3), "statements"), 100, places=6)
+
+    def test_restart_is_marked_and_not_counted(self):
+        def sample(second):
+            values = steady(second)
+            if second >= 300:
+                values.update(Uptime=second - 299, Questions=100 * (second - 300))
+            return values
+        self.collection.status(sample)
+        timeline = self.collection.timeline()
+        self.assertTrue(self.at(timeline, 5).restarted)
+        self.assertAlmostEqual(report.step_value(self.at(timeline, 6), "statements"), 100, places=6)
+
+    def test_refusals_are_taken_out_of_failed_connects(self):
+        def sample(second):
+            values = steady(second)
+            refused = max(0, min(second, 360) - 300)
+            values.update(Connection_errors_max_connections=refused, Aborted_connects=refused + 2)
+            return values
+        self.collection.status(sample)
+        row = self.at(self.collection.timeline(), 5, 30)
+        self.assertEqual(report.step_value(row, "refused"), 30)
+        self.assertEqual(report.step_value(row, "aborted"), 0)
+
+    def test_stretch_of_more_traffic_stands_out(self):
+        def sample(second):
+            extra = 200 * max(0, min(second, 420) - 300)
+            values = steady(second)
+            values["Questions"] += extra
+            return values
+        self.collection.status(sample)
+        found = {label: stretches for label, _, _, stretches in
+                 report.find_standouts(self.collection.timeline())}
+        (first, last, most, times), = found["Statements/s"]
+        self.assertEqual((first, last), (START + timedelta(minutes=5),
+                                         START + timedelta(minutes=6, seconds=30)))
+        self.assertAlmostEqual(times, 3, places=1)
+
+    def test_even_traffic_has_nothing_that_stands_out(self):
+        self.collection.status(steady)
+        self.assertEqual(report.find_standouts(self.collection.timeline()), [])
+
+
+class ProcessList(WithCollection):
+    def test_statement_over_several_lines_with_a_fake_field(self):
+        self.collection.status(steady)
+        self.collection.processlist(lambda minute: [
+            (7, "app", "10.0.0.5:5123", "Query", 4, "Sending data",
+             "SELECT *\nFROM t\n    Time: 99\nWHERE id = 5"),
+            (8, "app", "10.0.0.5:5124", "Sleep", 60, "", "NULL")])
+        timeline = self.collection.timeline()
+        statement, = timeline.statements
+        self.assertEqual(statement, "SELECT * FROM t Time: ? WHERE id = ?")
+        self.assertEqual(timeline.statements[statement].longest, 4)
+        _, sessions, idle = timeline.accounts["app@10.0.0.5"][0]
+        self.assertEqual((sessions, idle), (2, 1))
+
+
+class StatementsOverTime(WithCollection):
+    OLD = 1_000_000
+
+    def loads(self, rows):
+        self.collection.status(steady)
+        self.collection.statements(rows)
+        return {q.statement: q for q in self.collection.timeline().loads}
+
+    def test_rise_in_calls(self):
+        def rows(minute):
+            return [("a", "SELECT ?", 1000 + 60 * minute + 120 * max(0, min(minute, 7) - 5),
+                     10 * minute, self.OLD)]
+        calls = self.loads(rows)["SELECT ?"].calls
+        self.assertEqual([round(calls[START + timedelta(minutes=m)]) for m in range(10)],
+                         [60, 60, 60, 60, 60, 180, 180, 60, 60, 60])
+
+    def test_entering_the_list_is_not_a_rise(self):
+        def rows(minute):
+            late = [("b", "SELECT late", 900_000 + minute, 9e6, self.OLD)] if minute > 4 else []
+            return [("a", "SELECT ?", 60 * minute, minute, self.OLD), *late]
+        calls = self.loads(rows)["SELECT late"].calls
+        self.assertLessEqual(max(calls.values()), 1)
+        # Before it was in the list nobody knows: not zero.
+        self.assertNotIn(START + timedelta(minutes=2), calls)
+
+    def test_new_statement_counts_from_zero(self):
+        def rows(minute):
+            new = [("c", "SELECT new", 20 * (minute - 4), 5, 30 + 60 * (minute - 5))]
+            return [("a", "SELECT ?", 60 * minute, minute, self.OLD), *(new if minute > 4 else [])]
+        calls = self.loads(rows)["SELECT new"].calls
+        self.assertEqual(calls[START + timedelta(minutes=4)], 20)
+        self.assertEqual(calls[START + timedelta(minutes=2)], 0)
+
+    def test_falling_time_is_a_reset(self):
+        def rows(minute):
+            return [("a", "SELECT ?", 60 * minute, 100 * minute if minute < 5 else 1, self.OLD)]
+        self.assertGreaterEqual(min(self.loads(rows)["SELECT ?"].ms.values()), 0)
+
+
+class Gaps(WithCollection):
+    def test_missing_samples_are_spread(self):
+        def sample(second):
+            values = steady(second)
+            values["Slow_queries"] = second // 5
+            return None if 120 < second < 300 else values
+        self.collection.status(sample)
+        timeline = self.collection.timeline()
+        rates = {round(row.counters["slow"] / row.seconds, 6) for row in timeline.rows.values()
+                 if row.seconds >= 10}
+        self.assertEqual(rates, {0.2})
+        self.assertTrue(any(row.spread for row in timeline.rows.values()))
+
+    def test_last_sample_cut_before_uptime_is_no_restart(self):
+        def sample(second):
+            values = steady(second)
+            if second == 600:
+                del values["Uptime"]
+            return values
+        self.collection.status(sample)
+        self.assertFalse(any(row.restarted for row in self.collection.timeline().rows.values()))
+
+    def test_compressed_file_cut_short(self):
+        path = self.collection.metrics / "cut.gz"
+        with gzip.open(path, "wt") as f:
+            f.write("line\n" * 50_000)
+        path.write_bytes(path.read_bytes()[:200])
+        with redirect_stderr(io.StringIO()):
+            self.assertGreater(len(list(report.open_text(path))), 0)
+
+
+class OpenTransactions(WithCollection):
+    def test_account_comes_from_the_process_list(self):
+        self.collection.status(steady)
+        self.collection.processlist(lambda minute: [(7, "app", "10.0.0.5:5123", "Sleep", 60, "",
+                                                     "NULL")])
+        self.collection.innodb_status(lambda minute: [(7, 40 + 60 * minute, "localhost 127.0.0.1 root")])
+        held, = self.collection.timeline().open_transactions
+        self.assertEqual(held.account, "app")
+        self.assertEqual(held.doing, {"idle": 10})
+
+    def test_thread_line_read_without_the_process_list(self):
+        self.assertEqual(report.thread_account("localhost 127.0.0.1 root Sending data".split()),
+                         ("localhost", "root"))
+        self.assertEqual(report.thread_account("172.18.0.1 wikiapp Updating".split()),
+                         ("172.18.0.1", "wikiapp"))
+        self.assertEqual(report.thread_account("system user".split()), ("", "system user"))
+
+
+class Statements(unittest.TestCase):
+    def test_comments_and_names_are_not_values(self):
+        self.assertEqual(report.literal_free("/* don't cache */ SELECT * FROM t WHERE e='bob@x.org'"),
+                         "SELECT * FROM t WHERE e=?")
+        self.assertEqual(report.literal_free("SELECT `customer's` FROM t WHERE id = 5 -- it's\n"),
+                         "SELECT `customer's` FROM t WHERE id = ?")
+        self.assertEqual(report.literal_free("SELECT /*+ NO_ICP(t) */ a FROM t1 WHERE b = 'x'"),
+                         "SELECT /*+ NO_ICP(t) */ a FROM t1 WHERE b = ?")
+
+    def test_rows_of_an_insert_are_one_statement(self):
+        two = report.literal_free("INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+        three = report.literal_free("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        self.assertEqual(two, three)
+        self.assertEqual(report.statement_key(two),
+                         report.statement_key("INSERT INTO `t` VALUES (...) /* , ... */"))
+
+    def test_only_a_cut_statement_matches_a_longer_one(self):
+        where = "SELECT * FROM orders WHERE customer_id = ? AND region = ? AND placed > ?"
+        longer = where + " AND status = ? ORDER BY placed DESC LIMIT ?"
+        self.assertFalse(report.same_statement(report.statement_key(where + " " * 10),
+                                               report.statement_key(longer)))
+        cut = (longer + " " * 300)[:300].rstrip() + "x" * (300 - len(longer))
+        self.assertEqual(len(cut), 300)
+        self.assertTrue(report.same_statement(report.statement_key(cut[:120]),
+                                              report.statement_key(cut)))
+
+    def test_the_collectors_own_statements_on_newer_servers(self):
+        for statement in ("SHOW ENGINE `INNODB` STATUS",
+                          "SELECT `digest` , SCHEMA_NAME , SUBSTRING ( `digest_text` , ? , ? )",
+                          "SHOW GLOBAL STATUS"):
+            self.assertTrue(report.is_collector_sample(statement), statement)
+        self.assertFalse(report.is_collector_sample("SELECT * FROM `digest`"))
+
+    def test_dates_stay_when_the_days_differ(self):
+        self.assertEqual(report.seen_text("2026-11-06 01:00:00", "2026-12-14 08:00:00", "2026-12-14"),
+                         "2026-11-06 01:00:00 – 2026-12-14 08:00:00")
+        self.assertEqual(report.seen_text("2026-12-14 01:00:00.5", "2026-12-14 08:00:00", "2026-12-14"),
+                         "01:00:00 – 08:00:00")
+
+
+class TwoSpeeds(WithCollection):
+    def found(self, **options):
+        self.collection.speeds(**options)
+        return report.two_speeds(report.load_env(self.collection.env))
+
+    def test_digest_and_slow_log_are_one_statement(self):
+        self.assertTrue(report.same_statement(report.statement_key(RECENT),
+                                              report.statement_key(RECENT_DIGEST)))
+        self.assertFalse(report.same_statement(report.statement_key(RECENT),
+                                               report.statement_key("SELECT e.page_id")))
+
+    def test_another_plan(self):
+        speeds, = self.found()
+        self.assertEqual((speeds.slow_calls, speeds.quick_calls), (2000, 1000))
+        self.assertAlmostEqual(speeds.quick_ms, 4)
+        self.assertAlmostEqual(speeds.quick_rows, 100)
+        self.assertTrue(speeds.reads_more)
+
+    def test_nothing_left_for_the_quick_calls(self):
+        # Performance Schema's total a little below the slow log's: the quick calls' mean is
+        # unknown, but each was under long_query_time, and 10 s is far above 0.5 s.
+        speeds, = self.found(digest_s=19_990)
+        self.assertIsNone(speeds.quick_ms)
+
+    def test_wrapped_timer_is_not_a_duration(self):
+        self.assertIsNone(report.pfs_max_ms({"max_ms": "18446744073.71"}))
+        self.assertEqual(report.pfs_max_ms({"max_ms": "20000"}), 20000)
+        self.collection.speeds(max_ms=18446744073.71)
+        html_text, text = self.collection.render()
+        self.assertIn("timer wrapped", text)
+        self.assertNotIn("18,446,744", text.replace("recorded 18,446,744 s", ""))
+
+    def test_calls_that_waited(self):
+        speeds, = self.found(slow_rows=100)
+        self.assertFalse(speeds.reads_more)
+
+    def test_log_from_before_the_restart_is_not_compared(self):
+        self.assertEqual(self.found(first="2026-12-13 10:00:00"), [])
+
+    def test_log_read_in_part_is_not_compared(self):
+        self.assertEqual(self.found(bytes_read=500), [])
+
+
+class Charts(unittest.TestCase):
+    def test_thinning_keeps_the_highest_and_lowest(self):
+        values = [10.0] * 1000
+        values[503], values[777] = 999.0, 1.0
+        chart = report.Chart("t", "n", {"a": values},
+                             [START + timedelta(seconds=i) for i in range(1000)])
+        thin = report.downsample_chart(chart, 100)
+        self.assertLessEqual(len(thin.series["a"]), 110)
+        self.assertIn(999.0, thin.series["a"])
+        self.assertIn(1.0, thin.series["a"])
+
+
+    def test_thinning_keeps_a_break(self):
+        values = [10.0] * 1000
+        values[500] = None
+        chart = report.Chart("t", "n", {"a": values},
+                             [START + timedelta(seconds=i) for i in range(1000)])
+        self.assertIn(None, report.downsample_chart(chart, 100).series["a"])
+
+
+class Annotations(unittest.TestCase):
+    def test_markup_is_escaped(self):
+        out = report.annotation_html("<script>x</script> `<b>` **<i>**")
+        self.assertNotIn("<script>", out)
+        self.assertNotIn("<b>", out)
+        self.assertNotIn("<i>", out)
+        self.assertIn("<code>&lt;b&gt;</code>", out)
+
+    def test_lists_and_code(self):
+        out = report.annotation_html("Do this:\n1. First\n   more\n2. Second\n\n```sql\nSELECT 1;\n```")
+        self.assertEqual(out, '<p>Do this:</p><p class="item">1. First<br>more</p>'
+                              '<p class="item">2. Second</p><pre class="wrap">SELECT 1;</pre>')
+
+    def test_code_on_one_line_and_inside_bold(self):
+        self.assertEqual(report.annotation_html("Run\n```SET GLOBAL x=1;```\nthen wait"),
+                         "<p>Run<br><code>SET GLOBAL x=1;</code><br>then wait</p>")
+        self.assertEqual(report.annotation_html("**set `x`**"),
+                         "<p><strong>set <code>x</code></strong></p>")
+
+    def test_italics_but_not_stars(self):
+        self.assertIn("<em>Stretches that stand out</em>",
+                      report.annotation_html("See *Stretches that stand out* first."))
+        for plain in ("2 * 3 * 4", "SELECT * FROM t", "COUNT(*) and a*b"):
+            self.assertNotIn("<em>", report.annotation_html(plain))
+
+    def test_arithmetic_is_not_bold(self):
+        self.assertEqual(report.annotation_html("2 ** 3 ** 4"), "<p>2 ** 3 ** 4</p>")
+
+
+class Notes(unittest.TestCase):
+    def test_collector_failures_name_what_is_missing(self):
+        window = report.Window(collector_errors=[
+            'vmstat.out.gz: executable file not found in $PATH: "vmstat"'])
+        note = report.collector_errors_note(window)
+        self.assertIn("CPU column", note)
+        self.assertIn("sysstat", note)
+        self.assertEqual(report.collector_errors_note(report.Window()), "")
+
+    def test_unencrypted_connections_on_loopback_only_are_low(self):
+        def severity(bind):
+            env = report.Env(variables={"bind_address": bind,
+                                        "require_secure_transport": "OFF"})
+            return [level for level, text in report.security_findings(env)
+                    if "require_secure_transport" in text]
+        self.assertEqual(severity("127.0.0.1"), ["LOW"])
+        self.assertEqual(severity("0.0.0.0"), ["MEDIUM"])
+
+
+class Triggers(unittest.TestCase):
+    def test_trigger_is_found_under_its_table(self):
+        env = report.Env()
+        env.files = {"mariadb_schema": "--\n-- Current Database: `app`\n--\n\n"
+                     "CREATE TABLE `ticket` (`id` smallint);\n\n"
+                     "-- trigger audit on ticket, read from the data directory\n"
+                     "CREATE DEFINER=`root`@`localhost` TRIGGER audit AFTER UPDATE ON ticket "
+                     "FOR EACH ROW\n  INSERT INTO ticket_audit VALUES (OLD.id);\n"}
+        found = report.schema_triggers(env)
+        self.assertEqual(list(found), [("app", "ticket")])
+        self.assertTrue(found[("app", "ticket")][0].startswith("CREATE DEFINER"))
+
+
+class Space(unittest.TestCase):
+    def test_the_deepest_mount_that_holds_the_datadir(self):
+        env = report.Env(variables={"datadir": "/var/lib/mysql/"})
+        env.files = {"df": "Filesystem Type Size Used Avail Use% Mounted on\n"
+                           "overlay overlay 59G 4.6G 52G 9% /\n"
+                           "/dev/vdb1 ext4 200G 150G 50G 75% /var/lib/mysql\n"
+                           "/dev/vdc1 ext4 10G 1G 9G 10% /var/lib/mysql-files\n"}
+        self.assertTrue(report.datadir_space(env).startswith("50G free of 200G (75% used) on "
+                                                             "/var/lib/mysql"))
+
+
+class WholeReport(WithCollection):
+    def test_names_from_the_server_cannot_add_markup(self):
+        evil = "<img src=x onerror=alert(1)>"
+        self.collection.status(steady)
+        self.collection.speeds()
+        self.collection.processlist(lambda minute: [
+            (7, evil, f"{evil}:1", "Query", 4, f"Waiting {evil}", f"SELECT `{evil}` FROM edit_log")])
+        (self.collection.env / "mariadb_schema").write_text(
+            "USE `app`;\n\nCREATE TABLE `edit_log` (\n"
+            f"  `id` int(11) NOT NULL COMMENT '{evil}',\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB;\n")
+        notes = self.collection.root / "notes.json"
+        notes.write_text(json.dumps({"annotations": [
+            {"section": "summary", "title": evil, "author": evil, "body": evil}]}))
+        page, text = self.collection.render("--annotations", str(notes))
+        self.assertNotIn("<img src=x", page)
+        self.assertIn("### app.edit_log", text)
+        self.assertIn("### Statements with two speeds", text)
+
+    def test_metrics_alone(self):
+        self.collection.status(steady)
+        for path in self.collection.env.iterdir():
+            path.unlink()
+        self.collection.env.rmdir()
+        _, text = self.collection.render()
+        self.assertIn("### Timeline", text)
+
+    def test_environment_alone(self):
+        self.collection.speeds()
+        for path in self.collection.metrics.iterdir():
+            path.unlink()
+        self.collection.metrics.rmdir()
+        _, text = self.collection.render()
+        self.assertIn("### Statements with two speeds", text)
+
+
+
+class Tables(unittest.TestCase):
+    def test_times_stay_whole_but_attributes_do_not_change(self):
+        cell = report.keep_times_whole(
+            '<strong>12-17 23:49–23:52</strong>; 2026-12-17 23:59:56 <a title="12-17 23:00">x</a>')
+        self.assertIn('<span class="ts">12-17 23:49</span>', cell)
+        self.assertIn('<span class="ts">2026-12-17 23:59:56</span>', cell)
+        self.assertIn('title="12-17 23:00"', cell)
+
+
+
+class Prepared(unittest.TestCase):
+    class Status:
+        def __init__(self, **values):
+            self.values = values
+
+        def num(self, name):
+            return float(self.values.get(name, 0))
+
+    def test_a_prepared_workload_is_named(self):
+        note = report.prepared_note(self.Status(Com_stmt_execute=600, Questions=1000))
+        self.assertIn("60% of the statements", note)
+        self.assertIn("MDEV-38103", note)
+
+    def test_a_few_prepared_statements_are_not(self):
+        self.assertEqual(report.prepared_note(self.Status(Com_stmt_execute=10, Questions=1000)), "")
+        self.assertEqual(report.prepared_note(None), "")
+
+
+
+class TableActivity(unittest.TestCase):
+    """Rows read and written per table, sampled once a minute."""
+
+    @staticmethod
+    def samples(inserts_per_minute):
+        start = report.parse_timestamp("2026-12-18_01-00-00")
+        out, total = [], 0.0
+        for i, rate in enumerate([0] + inserts_per_minute):
+            total += rate
+            out.append((start + report.timedelta_seconds(60 * i),
+                        {"wikiload.wiki_page": [1000.0 * i, total, 0.0, 0.0]}))
+        return out
+
+    def test_a_burst_of_inserts_is_listed(self):
+        loads = report.table_loads(self.samples([100, 100, 100, 900, 800, 100, 100, 100]), 60)
+        self.assertEqual(loads[0].table, "wikiload.wiki_page")
+        html = report.render_table_loads(report.Timeline(step=60, rows=[], tables=loads), "%H:%M")
+        self.assertIn("Tables over time", html)
+        self.assertIn("inserted", html)
+        self.assertNotIn(">read<", html)  # steady at 1,000 a minute
+
+    def test_a_rebuilt_table_is_not_a_drop(self):
+        samples = self.samples([100] * 8)
+        samples[4][1]["wikiload.wiki_page"] = [0.0, 0.0, 0.0, 0.0]  # the counters started again
+        loads = report.table_loads(samples, 60)
+        self.assertTrue(all(v >= 0 for v in loads[0].rows["inserted"].values()))
+
+
+if __name__ == "__main__":
+    unittest.main()
