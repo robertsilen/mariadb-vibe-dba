@@ -176,8 +176,8 @@ the *Timeline* in section 5.** The first lists when each figure was well above i
 level. The second has a row for each step of clock time, with the load, the waits and the
 statements the process list caught running, so you can give every incident a start, an end
 and a likely cause. *Statements caught running*, *Statements over time*, *Tables over time*,
-*Sessions by account* and *Transactions held open* follow, and each chart's table says when its
-maximum was. `references/analysis.md` explains how to read them.
+*Sessions by account*, *Transactions held open* and *Lock waits caught* follow, and each
+chart's table says when its maximum was. `references/analysis.md` explains how to read them.
 
 Write your analysis to a JSON file:
 

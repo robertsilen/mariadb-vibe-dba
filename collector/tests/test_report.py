@@ -189,7 +189,7 @@ class Timeline(WithCollection):
         self.collection.status(sample)
         found = {label: stretches for label, _, _, stretches in
                  report.find_standouts(self.collection.timeline())}
-        (first, last, most, times), = found["Statements/s"]
+        (first, last, most, times, peak), = found["Statements/s"]
         self.assertEqual((first, last), (START + timedelta(minutes=5),
                                          START + timedelta(minutes=6, seconds=30)))
         self.assertAlmostEqual(times, 3, places=1)
@@ -591,6 +591,145 @@ class CronMatch(unittest.TestCase):
                  "first_seen": "2026-12-17 23:45:20", "last_seen": "2026-12-18 09:45:20"}]
         matched = report.statements_on_schedule(job, rows, "count_star", lambda r: 30.0)
         self.assertEqual([r["statement"] for r in matched], ["REPLACE INTO stats SELECT"])
+
+
+ERRORLOG = Path(__file__).resolve().parent.parent / "shell-plugin" / "vibe_dba" / "errorlog.py"
+spec = importlib.util.spec_from_file_location("vibe_dba_errorlog", ERRORLOG)
+errorlog = importlib.util.module_from_spec(spec)
+sys.modules["vibe_dba_errorlog"] = errorlog
+spec.loader.exec_module(errorlog)
+
+
+class StretchPeak(unittest.TestCase):
+    def test_a_longer_stretch_says_when_its_peak_was(self):
+        at = datetime(2026, 12, 18, 9, 38)
+        values = {at + timedelta(minutes=i): v for i, v in enumerate([1500, 11400, 6000, 1500])}
+        values[at + timedelta(minutes=10)] = 1600
+        text = report.stretches_text(report.find_stretches(values, 763, 1.5, 10, 60), "%H:%M",
+                                     report.format_number)
+        self.assertIn("09:38–09:41</strong> (peak 11.4k at 09:39, 14.9×)", text)
+        self.assertIn("09:48</strong> (1.6k, 2.1×)", text)
+
+
+INNODB_WAITS = """------------------------
+LATEST DETECTED DEADLOCK
+------------------------
+2026-12-18 10:05:01 0x1
+*** (1) TRANSACTION:
+TRANSACTION 1, ACTIVE 0 sec starting index read
+LOCK WAIT 3 lock struct(s), heap size 1128, 2 row lock(s)
+MariaDB thread id 5, OS thread handle 1, query id 2 172.18.0.1 wikiapp Updating
+UPDATE page_stats SET views = views + 1 WHERE lang = 'fi' AND page_id = 7
+*** WAITING FOR THIS LOCK TO BE GRANTED:
+RECORD LOCKS space id 9 page no 3 n bits 80 index PRIMARY of table `wikiload`.`page_stats` trx id 1 lock_mode X waiting
+------------
+TRANSACTIONS
+------------
+---TRANSACTION 2181390, ACTIVE 1 sec starting index read
+mysql tables in use 1, locked 1
+LOCK WAIT 2 lock struct(s), heap size 1120, 1 row lock(s)
+MariaDB thread id 6973, OS thread handle 2, query id 3 172.18.0.1 wikiapp Searching rows for update
+UPDATE ticket SET status = 'closed' WHERE status = 'open' ORDER BY id LIMIT 1
+------- TRX HAS BEEN WAITING 2145233 us FOR THIS LOCK TO BE GRANTED:
+RECORD LOCKS space id 56 page no 4 n bits 320 index status of table `wikiload`.`ticket` trx id 2181390 lock_mode X waiting
+Record lock, heap no 6 PHYSICAL RECORD: n_fields 2; compact format; info bits 0
+------------------
+---TRANSACTION 2181391, ACTIVE 12 sec
+LOCK WAIT 1 lock struct(s), heap size 1120, 0 row lock(s)
+MariaDB thread id 6980, OS thread handle 3, query id 4 localhost root Waiting
+ALTER TABLE edit_log FORCE
+------- TRX HAS BEEN WAITING 12 SEC FOR THIS LOCK TO BE GRANTED:
+TABLE LOCK table `wikiload`.`edit_log` trx id 2181391 lock mode X waiting
+---TRANSACTION 2181392, ACTIVE 200 sec
+2 lock struct(s), heap size 1128, 2 row lock(s)
+MariaDB thread id 7115, OS thread handle 4, query id 5 172.18.0.1 wikiapp
+"""
+
+
+class LockWaits(WithCollection):
+    def test_waits_name_their_lock_and_the_likely_holder(self):
+        self.collection.status(steady)
+        with gzip.open(self.collection.metrics / "innodb_status.out.gz", "wt") as f:
+            for minute in range(3):
+                f.write(stamp(START + timedelta(minutes=minute, seconds=1)) + INNODB_WAITS)
+        timeline = self.collection.timeline()
+        waits = timeline.lock_waits
+        self.assertEqual(len(waits), 6)
+        ticket, alter = waits[:2]
+        self.assertEqual((ticket.thread, ticket.account, ticket.lock),
+                         ("6973", "wikiapp", "index status of `wikiload`.`ticket`"))
+        self.assertAlmostEqual(ticket.seconds, 2.145233)
+        self.assertEqual(ticket.statement,
+                         "UPDATE ticket SET status = ? WHERE status = ? ORDER BY id LIMIT ?")
+        self.assertEqual((alter.lock, alter.seconds), ("table lock on `wikiload`.`edit_log`", 12))
+        html_ = report.render_lock_waits(timeline, {}, "%H:%M:%S", None)
+        self.assertIn("thread 7115 (wikiapp, 2 row locks)", html_)
+        self.assertNotIn("page_stats", html_)
+
+
+class DeadlockMinutes(unittest.TestCase):
+    def test_each_minute_once_with_its_count(self):
+        times = [datetime(2026, 12, 17, 23, 59, 50), datetime(2026, 12, 18, 10, 5, 1),
+                 datetime(2026, 12, 18, 10, 5, 40), datetime(2026, 12, 18, 10, 6, 2)]
+        self.assertEqual(report.deadlock_minutes(times),
+                         "2026-12-17 23:59, 2026-12-18 10:05 (2), 10:06")
+
+
+class ErrorMinutes(unittest.TestCase):
+    def test_counted_per_minute_and_shown_for_the_window(self):
+        lines = (["2026-12-18  9:48:50 0 [Warning] Access denied for user 'app'@'10.0.0.5' "
+                  "(using password: YES)"] * 5
+                 + ["2026-12-18  9:49:01 0 [Warning] Aborted connection 0 to db: 'unconnected' "
+                    "user: 'unauthenticated' host: 'connecting host' (Too many connections)"] * 3
+                 + ["2026-12-18  9:49:02 0 [Note] Something ordinary",
+                    "2026-12-18  8:00:00 0 [Warning] Before the window"])
+        minutes = {}
+        errorlog.summarize(lines, minutes=minutes)
+        columns, rows = errorlog.minute_rows(minutes)
+        self.assertEqual(columns, errorlog.MINUTE_COLUMNS)
+        self.assertEqual([(r[0], r[3]) for r in rows],
+                         [("2026-12-18 8:00", 1), ("2026-12-18 9:48", 5), ("2026-12-18 9:49", 3)])
+        env = report.Env(tables={"error_log_minutes": [dict(zip(columns, map(str, r))) for r in rows]})
+        window = report.Window(start=datetime(2026, 12, 18, 9, 20, 51),
+                               stop=datetime(2026, 12, 18, 10, 22))
+        text = report.html_to_text(report.render_error_minutes(env, window))
+        self.assertRegex(text, r"\n09:48 \| 5\b")
+        self.assertRegex(text, r"\n09:49 \|\s*\| 3\b")
+        self.assertNotIn("08:00", text)
+
+
+class WindowConnections(WithCollection):
+    def test_peak_and_minutes_at_the_limit(self):
+        def sample(second):
+            values = steady(second)
+            full = 180 <= second < 300
+            values["Threads_connected"] = 80 if full else 10
+            values["Connection_errors_max_connections"] = 5 * max(0, min(second, 300) - 180)
+            return values
+        self.collection.status(sample)
+        window = report.read_window(self.collection.metrics)
+        report.build_charts(self.collection.metrics, window, 900)
+        most, at, refused, full = report.window_connections(window, 80)
+        self.assertEqual((most, at), (80, START + timedelta(minutes=3)))
+        # Ten minutes make a timeline of 30-second steps: four of them at the limit.
+        self.assertEqual(window.timeline.step, 30)
+        self.assertEqual(full, [START + timedelta(minutes=3, seconds=30 * i) for i in range(4)])
+        self.assertEqual(refused, 600)
+        env = report.Env(variables={"max_connections": "80"},
+                         status={"Max_used_connections": "81", "Connection_errors_max_connections": "600"})
+        text = report.html_to_text(report.render_connections(env, window))
+        self.assertIn("80, first at 2026-12-14 15:23; at the limit in 2 minutes of the timeline, "
+                      "from 15:23", text)
+        self.assertIn("600 of them in the metrics window", text)
+
+
+class Container(unittest.TestCase):
+    def test_an_overlay_root_is_a_container(self):
+        env = report.Env(files={"mounts": "overlay / overlay rw,relatime,lowerdir=/a 0 0\n"
+                                          "/dev/vdb1 /var/lib/mysql ext4 rw 0 0\n"})
+        self.assertEqual(report.in_container(env), "its root file system is overlay")
+        env.files["mounts"] = "/dev/sda1 / ext4 rw 0 0\n"
+        self.assertEqual(report.in_container(env), "")
 
 
 if __name__ == "__main__":

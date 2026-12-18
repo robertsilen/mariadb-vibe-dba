@@ -18,6 +18,9 @@ KIND_CHARS = 200
 EXAMPLE_CHARS = 300
 
 COLUMNS = ["severity", "count", "first_seen", "last_seen", "message", "example"]
+# Minutes kept of the per-minute counts: the last day that had errors or warnings.
+MINUTES_KEPT = 1440
+MINUTE_COLUMNS = ["minute", "severity", "message", "count"]
 
 # 2026-12-14 15:53:38 0 [Warning] ...   (10.1.? and later)
 # 201214 15:53:38 [Warning] ...         (older)
@@ -85,8 +88,12 @@ def _clean(text, limit):
     return re.sub(r"\s+", " ", text).strip()[:limit]
 
 
-def summarize(lines, top=TOP):
-    """(columns, rows, stats): message kinds, errors first, then by count."""
+def summarize(lines, top=TOP, minutes=None):
+    """(columns, rows, stats): message kinds, errors first, then by count.
+
+    Given a dict as `minutes`, also counts the errors and warnings of each kind per
+    minute into it, {(minute, severity, kind): count}: when they came is what tells a
+    connection storm's order, and first and last seen do not."""
     groups = {}
     stats = {"lines": 0, "messages": 0, "first": "", "last": ""}
     for count_key, last_key, _ in MILESTONES:
@@ -117,6 +124,9 @@ def summarize(lines, top=TOP):
             stats[count_key] += 1
             stats[last_key] = when
         key = (severity, kind(message))
+        if minutes is not None and severity in ("ERROR", "Warning"):
+            at = (when[:-3], severity, key[1])
+            minutes[at] = minutes.get(at, 0) + 1
         g = groups.get(key)
         if g is None:
             g = groups[key] = {"count": 0, "first": when, "last": when, "example": ""}
@@ -133,3 +143,21 @@ def summarize(lines, top=TOP):
         stats[severity.lower() + "s"] = sum(
             g["count"] for (s, _), g in groups.items() if s == severity)
     return COLUMNS, rows, stats
+
+
+def minute_rows(minutes, kept=MINUTES_KEPT):
+    """(columns, rows) of the per-minute counts, for the last `kept` minutes that had
+    any, oldest first."""
+    order = sorted({minute for minute, _, _ in minutes}, key=_minute_key)[-kept:]
+    keep = set(order)
+    rows = [(minute, severity, message, count)
+            for (minute, severity, message), count in minutes.items() if minute in keep]
+    rows.sort(key=lambda row: (_minute_key(row[0]), _ORDER.get(row[1], 3), -row[3]))
+    return MINUTE_COLUMNS, rows
+
+
+def _minute_key(minute):
+    """Sort key for a minute as the log writes it: "2026-12-18 9:48" or "201218 9:48"."""
+    day, _, clock = minute.partition(" ")
+    hour, _, mins = clock.partition(":")
+    return day, int(hour or 0), int(mins or 0)

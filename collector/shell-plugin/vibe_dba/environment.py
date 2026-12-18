@@ -600,13 +600,18 @@ def collect_error_log_summary(ctx, path):
     try:
         lines, read, size = errorlog.read_tail(path)
         meta["bytes_read"], meta["file_size"] = str(read), str(size)
-        columns, rows, stats = errorlog.summarize(lines)
+        minutes = {}
+        columns, rows, stats = errorlog.summarize(lines, minutes=minutes)
     except OSError as error:
         meta["error"] = str(error)
     else:
         meta.update(stats)
         ctx.write("error_log_summary",
                   f"-----error log messages by kind, from {path}=====\n"
+                  + format_batch(columns, rows))
+        columns, rows = errorlog.minute_rows(minutes)
+        ctx.write("error_log_minutes",
+                  f"-----error log errors and warnings per minute, from {path}=====\n"
                   + format_batch(columns, rows))
     ctx.write("error_log_meta", "".join(
         f"{k}\t{str(v).replace(chr(9), ' ').replace(chr(10), ' ')}\n" for k, v in meta.items()))
@@ -752,6 +757,9 @@ ANALYSIS_QUERIES = (
     # Where the server's time goes, and which statements read far more rows than
     # they return: a missing index shows as millions examined for a few sent.
     ("pfs_statements_by_time", "SELECT schema_name, SUBSTR(digest_text,1,300) AS statement, count_star, ROUND(sum_timer_wait/1e12,3) AS total_s, ROUND(avg_timer_wait/1e9,2) AS avg_ms, ROUND(max_timer_wait/1e9,2) AS max_ms, sum_rows_examined, sum_rows_sent, sum_rows_affected, sum_no_index_used, sum_no_good_index_used, sum_created_tmp_disk_tables, sum_sort_merge_passes, sum_errors, first_seen, last_seen FROM performance_schema.events_statements_summary_by_digest ORDER BY sum_timer_wait DESC LIMIT 25"),
+    # Rows read through each index, and with none (index_name NULL), since the start. Unlike
+    # the statement digests these count prepared statements too (MDEV-38103).
+    ("pfs_index_reads", "SELECT object_schema, object_name, IFNULL(index_name, '') AS index_name, count_fetch FROM performance_schema.table_io_waits_summary_by_index_usage WHERE object_schema NOT IN ('mysql','performance_schema','information_schema','sys') AND count_fetch > 0 ORDER BY count_fetch DESC LIMIT 1000"),
     ("pfs_statements_by_rows_examined", "SELECT schema_name, SUBSTR(digest_text,1,300) AS statement, count_star, ROUND(sum_timer_wait/1e12,3) AS total_s, ROUND(avg_timer_wait/1e9,2) AS avg_ms, ROUND(max_timer_wait/1e9,2) AS max_ms, sum_rows_examined, sum_rows_sent, sum_rows_affected, sum_no_index_used, sum_no_good_index_used, sum_created_tmp_disk_tables, sum_sort_merge_passes, sum_errors, first_seen, last_seen FROM performance_schema.events_statements_summary_by_digest ORDER BY sum_rows_examined DESC LIMIT 15"),
 
     # Size on disk. information_schema.tables leaves out full-text indexes'

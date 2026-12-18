@@ -124,8 +124,11 @@ the account it ran as and that account's grants, reads triggers from the data di
 statement shape, from `mysql.slow_log` or, on the server, from the file. Only that
 summary leaves the server, with literals replaced by `?`; the log itself does not
 (`vibe_dba/slowlog.py`). On the server it also counts every kind of message in the error
-log, with the server's starts and crash recoveries (`vibe_dba/errorlog.py`): the tail
-alone can hold nothing but one flood of the same warning.
+log, with the server's starts and crash recoveries, and the errors and warnings of each
+kind per minute over the last day that had any (`vibe_dba/errorlog.py`): the tail alone
+can hold nothing but one flood of the same warning. When Performance Schema is on, it
+also reads the rows each table has read through each index, and with none, since the
+server started.
 
 `collectMetrics` samples over the window: `SHOW GLOBAL STATUS` and
 `information_schema.INNODB_METRICS` every second, `SHOW ENGINE INNODB STATUS` and

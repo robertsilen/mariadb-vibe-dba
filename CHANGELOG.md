@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+Left over from the fourth blind test, where agents had to read the raw collection or
+misread the report:
+
+- A stretch of several minutes gives when its peak was: "09:38–09:48 (peak 11.4k at 09:39,
+  14.9×)". Two of three agents read the bracketed figure as the level of the whole stretch.
+- New table, *Lock waits caught*: the sessions InnoDB's status showed waiting for a lock,
+  with the table and index they waited on, how long, and the transactions open with row
+  locks at the time as likely holders. All three agents grepped InnoDB status for this.
+- *Deadlocks* gives the minutes each kind was seen, so kinds can be matched to the
+  timeline's counts.
+- The collector counts the error log's errors and warnings per minute and kind, and the
+  report shows the metrics window's minutes: the order of a connection storm, which the
+  first and last times of each kind do not give.
+- Section 4 gives the window's own connection peak and the minutes at the limit, and how
+  many refusals fell in the window. The server's peak is since its start.
+- When the collector ran in a container (an overlay root file system), section 2 says
+  that CPU, memory, disks and network are the whole host's, and the CPU stretch is marked
+  *whole host*. `analysis.md` says high CPU alone then does not show that MariaDB used it.
+- *Tables with no secondary index* gives the rows each table read through its primary key
+  and with no index, from Performance Schema's per-index totals, which count prepared
+  statements too. On the lab, `page_stats` was mostly read by its key but also scanned
+  about twice, and `page_view_log`, which has no index at all, read 21 times over.
+
 ## 1.2.0 — 2026-12-18
 
 Gaps found by auditing a load-test server with problems planted on purpose.

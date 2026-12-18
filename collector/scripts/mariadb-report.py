@@ -155,6 +155,16 @@ class Session(NamedTuple):
         return bool(self.statement) and self.command not in ("Sleep", "Daemon")
 
 
+class LockWait(NamedTuple):
+    """A session InnoDB showed waiting for a lock in one status sample."""
+    moment: datetime
+    thread: str
+    account: str
+    statement: str
+    lock: str       # "index status of `db`.`table`" or "table lock on `db`.`table`"
+    seconds: float  # how long it had waited when the sample was taken
+
+
 @dataclass
 class OpenTransaction:
     """A transaction followed through the InnoDB status samples."""
@@ -208,12 +218,15 @@ class Timeline:
     rows: dict[datetime, TimelineRow] = field(default_factory=dict)
     exact: bool = True
     cpu_exact: bool = True
+    # The collector ran in a container, so CPU and memory are the whole host's.
+    host_wide: bool = False
     statements: dict[str, StatementSighting] = field(default_factory=dict)
     process_samples: int = 0
     # Sessions other than the collector's own, in all samples together.
     sessions_seen: int = 0
     open_transactions: list[OpenTransaction] = field(default_factory=list)
     transaction_samples: int = 0
+    lock_waits: list[LockWait] = field(default_factory=list)
     # What each statement did per step, when the collector sampled it.
     loads: list[StatementLoad] = field(default_factory=list)
     # "missing" when the collection has no statement samples, "empty" when it has the file
@@ -573,6 +586,8 @@ def build_charts(metrics_dir: Path, window: Window, max_points: int) -> list[Cha
         parse_open_transactions(
             find_metric(metrics_dir, "innodb_status.out.gz", "innodb_status.out")))
     if window.timeline:
+        window.timeline.lock_waits = parse_lock_waits(
+            find_metric(metrics_dir, "innodb_status.out.gz", "innodb_status.out"))
         sampled = find_metric(metrics_dir, "statements.out.gz", "statements.out")
         window.timeline.loads = statement_loads(
             parse_statement_samples(sampled), max(60, window.timeline.step))
@@ -1226,6 +1241,66 @@ def parse_open_transactions(
     return samples
 
 
+_LOCK_WAITED = re.compile(r"^------- TRX HAS BEEN WAITING (\d+) (us|SEC) FOR THIS LOCK")
+
+
+def parse_lock_waits(path: Path | None) -> list[LockWait]:
+    """Sessions waiting for a lock in the TRANSACTIONS section of each InnoDB status
+    sample: a transaction marked LOCK WAIT, then its thread, its statement, how long it
+    had waited (microseconds in MariaDB 11, seconds before) and the lock it wanted. The
+    deadlock section prints its transactions without the leading dashes, so it is not read."""
+    found: list[LockWait] = []
+    moment: datetime | None = None
+    # Only a transaction of the TRANSACTIONS section, which starts with "---TRANSACTION",
+    # can begin a wait: the deadlock section before it has LOCK WAIT lines too.
+    state = "outside"
+    thread = account = ""
+    statement: list[str] = []
+    waited = 0.0
+    for line in open_text(path):
+        if line.startswith("#TS"):
+            moment, state = parse_timestamp(line[3:]), "outside"
+            continue
+        if moment is None:
+            continue
+        if line.startswith("---TRANSACTION"):
+            state = ""
+            continue
+        if line.startswith("LOCK WAIT ") and state == "":
+            state, thread, account, statement = "header", "", "", []
+            continue
+        if state == "header":
+            match = re.match(r"^MariaDB thread id (\d+), .*?query id \d+ ?(.*)$", line)
+            if match:
+                thread, account = match.group(1), thread_account(match.group(2).split())[1]
+                state = "statement"
+            continue
+        if state == "statement":
+            match = _LOCK_WAITED.match(line)
+            if match:
+                waited = float(match.group(1)) / (1e6 if match.group(2) == "us" else 1)
+                state = "lock"
+            else:
+                statement.append(line.strip())
+            continue
+        if state == "lock":
+            match = _RECORD_LOCK.match(line)
+            lock = ""
+            if match:
+                index, table, partition, _ = match.groups()
+                lock = (f"index {index} of {table}"
+                        + (f" partition {partition}" if partition else ""))
+            else:
+                match = _TABLE_LOCK.match(line)
+                if match:
+                    lock = f"table lock on {match.group(1)}"
+            if lock:
+                found.append(LockWait(moment, thread, account,
+                                      literal_free(" ".join(statement)), lock, waited))
+            state = "done"
+    return found
+
+
 # Counter columns of the timeline: key, the status counters added up, and whether
 # the cell is a rate per second or a count for the whole step.
 TIMELINE_COUNTERS = (
@@ -1447,7 +1522,7 @@ def render_table_loads(timeline: Timeline, clock: str) -> str:
         "Performance Schema's table I/O totals sampled once a minute. They count every statement, "
         "prepared ones included, but not which statement it was: compare the times with "
         "<em>Statements over time</em> and the timeline. Listed when a figure was at least 1.5 "
-        "times its usual level (its median) and clearly more; in brackets, the highest. A rise "
+        "times its usual level (its median) and clearly more; in brackets, the highest minute and when it was. A rise "
         "in rows read with no rise in disk reads is the same rows read again."
         + (f" {plain} other table{'s' if plain > 1 else ''} showed no such rise." if plain else "")
         + "</p>"
@@ -1897,6 +1972,8 @@ def render_html(
     def ann(anchor: str) -> str:
         return render_annotations(annotations, anchor)
 
+    if env and window and window.timeline and in_container(env):
+        window.timeline.host_wide = True
     if env:
         sections = [
             section("1", "Executive Summary",
@@ -1908,7 +1985,7 @@ def render_html(
             section("2", "Server Identity and Environment",
                     "Version, host, uptime and what the server logged. Every other number in "
                     "this report is read in the light of these.",
-                    render_identity(env) + render_cron(env) + render_error_log(env)
+                    render_identity(env) + render_cron(env) + render_error_log(env, window)
                     + ann("identity")),
             section("3", "InnoDB Configuration and Health",
                     "InnoDB is MariaDB's default storage engine. It decides how data is cached, "
@@ -1916,7 +1993,7 @@ def render_html(
                     render_innodb(env, window) + ann("innodb")),
             section("4", "Connections and Threading",
                     "Every client connection costs memory and a thread.",
-                    render_connections(env) + ann("connections")),
+                    render_connections(env, window) + ann("connections")),
             section("5", "Query Performance Indicators",
                     "How the server is being asked to work, and whether it is coping.",
                     render_query_indicators(env, charts_html, window, charts)
@@ -2909,6 +2986,19 @@ def render_workload_profile(env: Env, window: Window) -> str:
     return table_html(["Mix", "Statements", "Share"], rows) + note
 
 
+_CONTAINER_ROOT = {"overlay", "aufs", "fuse-overlayfs"}
+
+
+def in_container(env: Env) -> str:
+    """Why the collector seems to have run in a container, or "" if it does not. A
+    container's root file system is an overlay of image layers; a machine's is not."""
+    for line in env.text("mounts").splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[1] == "/" and fields[2] in _CONTAINER_ROOT:
+            return f"its root file system is {fields[2]}"
+    return ""
+
+
 def render_identity(env: Env) -> str:
     summary = env.text("native-mariadb-summary")
     def from_summary(key: str) -> str:
@@ -2955,7 +3045,17 @@ def render_identity(env: Env) -> str:
     space = datadir_space(env)
     if space:
         rows.append(["Space for the data", html.escape(space)])
-    return table_html(["Item", "Value"], rows)
+    container = in_container(env)
+    note = ""
+    if container:
+        rows.append(["Runs in", "a container"])
+        note = ('<p class="caveat"><strong>The collector ran in a container</strong> ('
+                + html.escape(container) + "). What it read from the operating system, CPU, "
+                "memory, disks and network, is the whole host's: other containers on it, an "
+                "application or a load generator among them, show in those figures too. CPU and "
+                "RAM above are the host's, not a limit set for the container. MariaDB's own "
+                "counters are the server's alone.</p>")
+    return table_html(["Item", "Value"], rows) + note
 
 
 def datadir_space(env: Env) -> str:
@@ -3278,7 +3378,72 @@ def summarize_error_tail(text: str) -> tuple[list[dict[str, str]], dict[str, str
     return rows, {k: str(v) for k, v in stats.items()}
 
 
-def render_error_log(env: Env) -> str:
+def error_minute(text: str) -> datetime | None:
+    """A minute as the error log writes it: "2026-12-18 9:48", or "201218 9:48" before 10.1."""
+    for form in ("%Y-%m-%d %H:%M", "%y%m%d %H:%M"):
+        try:
+            return datetime.strptime(" ".join(text.split()), form)
+        except ValueError:
+            pass
+    return None
+
+
+# Kinds of message shown as columns of the per-minute table, and minutes listed.
+ERROR_MINUTE_KINDS = 4
+ERROR_MINUTES_SHOWN = 40
+
+
+def render_error_minutes(env: Env, window: Window | None) -> str:
+    """Errors and warnings per minute of the metrics window, a column per kind, so that
+    the order of a flood shows: which message came first, and when it stopped."""
+    if not env.checked("error_log_minutes"):
+        return ""
+    counts: dict[datetime, dict[str, int]] = {}
+    for row in env.table("error_log_minutes"):
+        minute = error_minute(row.get("minute", ""))
+        if minute is None:
+            continue
+        if window and window.start and window.stop and not (
+                window.start.replace(second=0, microsecond=0) <= minute <= window.stop):
+            continue
+        kind, kinds = row.get("message", ""), counts.setdefault(minute, {})
+        kinds[kind] = kinds.get(kind, 0) + int(number(row.get("count")))
+    if not counts:
+        return ('<p class="none">No errors or warnings were logged during the metrics window.</p>'
+                if window and window.start else "")
+    totals: dict[str, int] = {}
+    for kinds in counts.values():
+        for kind, count in kinds.items():
+            totals[kind] = totals.get(kind, 0) + count
+    columns = sorted(totals, key=lambda k: -totals[k])[:ERROR_MINUTE_KINDS]
+    others = len(totals) - len(columns)
+    minutes = sorted(counts)
+    if len(minutes) > ERROR_MINUTES_SHOWN:
+        busiest = sorted(minutes, key=lambda m: -sum(counts[m].values()))[:ERROR_MINUTES_SHOWN]
+        minutes = sorted(busiest)
+    one_day = minutes[0].date() == minutes[-1].date()
+    rows = []
+    for minute in minutes:
+        kinds = counts[minute]
+        rows.append([minute.strftime("%H:%M" if one_day else "%Y-%m-%d %H:%M")]
+                    + [human_count(kinds.get(kind, 0)) if kinds.get(kind) else "" for kind in columns]
+                    + ([human_count(sum(c for k, c in kinds.items() if k not in columns)) or ""]
+                       if others else []))
+    left = len(counts) - len(minutes)
+    lead = (
+        '<p class="lead">Errors and warnings per minute of the metrics window, by kind, as the '
+        "collector counted them in the log: the order of what the counts above add up. A minute "
+        "with none is left out."
+        + (f" Only the {ERROR_MINUTES_SHOWN} minutes with the most are listed; {left} more "
+           "had fewer." if left else "") + "</p>")
+    headers = ["Minute"] + [kind if len(kind) <= 90 else kind[:89].rstrip() + "…"
+                            for kind in columns] + (
+        [f"{others} other kind{'s' if others > 1 else ''}"] if others else [])
+    return ('<h3>Error log, minute by minute</h3>' + lead + '<div class="dense">'
+            + table_html(headers, rows) + "</div>")
+
+
+def render_error_log(env: Env, window: Window | None = None) -> str:
     meta = key_values(env.text("error_log_meta"))
     tail = env.text("error_log_tail")
     path = env.var("log_error", "")
@@ -3346,7 +3511,8 @@ def render_error_log(env: Env) -> str:
     return ("<h3>Error log</h3>" + lead + life
             + table_html(["Severity", "Count", "First", "Last", "Message", "Latest example"],
                          table_rows, "No errors or warnings.")
-            + (f'<p class="none">{more} more kinds of error or warning are not shown.</p>' if more > 0 else ""))
+            + (f'<p class="none">{more} more kinds of error or warning are not shown.</p>' if more > 0 else "")
+            + render_error_minutes(env, window))
 
 
 def render_innodb(env: Env, window: Window) -> str:
@@ -3421,6 +3587,23 @@ def render_innodb(env: Env, window: Window) -> str:
     )
 
 
+def deadlock_minutes(times: list[datetime], most: int = 16) -> str:
+    """Each minute a kind of deadlock was seen, with how many when more than one, so that
+    kinds can be matched to the minutes the timeline counts. The date is given when it
+    changes."""
+    minutes: dict[datetime, int] = {}
+    for moment in times:
+        minute = moment.replace(second=0, microsecond=0)
+        minutes[minute] = minutes.get(minute, 0) + 1
+    cells, day = [], None
+    for minute, count in list(minutes.items())[:most]:
+        cells.append(minute.strftime("%H:%M" if minute.date() == day else "%Y-%m-%d %H:%M")
+                     + (f" ({count})" if count > 1 else ""))
+        day = minute.date()
+    more = len(minutes) - most
+    return ", ".join(cells) + (f" and {more} more minutes" if more > 0 else "")
+
+
 def render_deadlocks(env: Env, window: Window) -> str:
     """Deadlocks: the counter, and the ones caught in the InnoDB status, grouped by
     the statements involved."""
@@ -3439,13 +3622,7 @@ def render_deadlocks(env: Env, window: Window) -> str:
     for items in sorted(groups.values(), key=lambda d: (-len(d), d[0].time or datetime.min)):
         last = items[-1]
         times = [d.time for d in items if d.time]
-        if not times:
-            when = ""
-        elif len(times) == 1:
-            when = f"{times[0]:%Y-%m-%d %H:%M:%S}"
-        else:
-            end = f"{times[-1]:%H:%M:%S}" if times[-1].date() == times[0].date() else f"{times[-1]:%Y-%m-%d %H:%M:%S}"
-            when = f"{times[0]:%Y-%m-%d %H:%M:%S} to {end}"
+        when = deadlock_minutes(times)
         if window.start and times and times[-1] < window.start:
             when += ", before the metrics window"
         cells = []
@@ -3468,7 +3645,8 @@ def render_deadlocks(env: Env, window: Window) -> str:
         + (f"and the collector read it {samples} time{'s' if samples != 1 else ''} during the "
            f"metrics window. The {len(found)} distinct one{'s' if len(found) != 1 else ''} it "
            f"found {'are' if len(found) != 1 else 'is'} a sample, grouped by the statements "
-           "involved."
+           "involved, with the minutes each kind was seen; the timeline's Deadlocks column counts "
+           "all of them minute by minute."
            if samples else "so this is the one in the status read at collection time.")
         + "</p>")
     return ("<h3>Deadlocks</h3>" + lead
@@ -3516,7 +3694,30 @@ CONNECTION_ERRORS = {
 }
 
 
-def render_connections(env: Env) -> str:
+def plural(count: int, word: str) -> str:
+    return f"{human_count(count)} {word}{'' if count == 1 else 's'}"
+
+
+def window_connections(window: Window | None, limit: float
+                       ) -> tuple[float, datetime, float, list[datetime]] | None:
+    """(most connected, the step it was first reached, refused at the limit, the steps
+    at the limit) in the metrics window, from the status samples. The server's own peak
+    is since its start."""
+    timeline = window.timeline if window else None
+    if not timeline:
+        return None
+    most, at, refused, full = -1.0, None, 0.0, []
+    for moment, row in sorted(timeline.rows.items()):
+        connected = row.gauges.get("connected")
+        if connected and max(connected) > most:
+            most, at = max(connected), moment
+        if connected and limit and max(connected) >= limit:
+            full.append(moment)
+        refused += row.counters.get("refused", 0.0)
+    return (most, at, refused, full) if at is not None else None
+
+
+def render_connections(env: Env, window: Window | None = None) -> str:
     max_conn = env.num("max_connections", "variables")
     peak = env.num("Max_used_connections")
     peak_time = env.status.get("Max_used_connections_time", "")
@@ -3535,11 +3736,25 @@ def render_connections(env: Env) -> str:
         [code("max_connections"), html.escape(env.var("max_connections", "?")),
          "Configured connection limit"],
     ]
+    in_window = window_connections(window, max_conn)
+    if in_window:
+        most, at, _, full = in_window
+        rows.insert(2, [
+            "Peak in the metrics window",
+            f"{human_count(most)}, first at {at:%Y-%m-%d %H:%M}"
+            + (f"; at the limit in {plural(len(full) * window.timeline.step // 60, 'minute')} "
+               f"of the timeline, from {full[0]:%H:%M}" if full else ""),
+            f"Highest {code('Threads_connected')} in any status sample of the window, and the "
+            f"{step_text(window.timeline.step)} it was first reached. It also counts the server's "
+            "own threads, such as the event scheduler, so it can read one or two more than the "
+            "client connections the peak above counts, which may be from before the window"])
     if "Connection_errors_max_connections" in env.status:
-        rows.append(["Refused at the limit", lifetime_count(env, "Connection_errors_max_connections"),
+        rows.append(["Refused at the limit", lifetime_count(env, "Connection_errors_max_connections")
+                     + (f"; {human_count(in_window[2])} of them in the metrics window"
+                        if in_window and "refused" in TIMELINE_MODES else ""),
                      "Connection attempts turned away with \"Too many connections\" because "
-                     + code("max_connections") + " was reached. The application saw each one as "
-                     "an error"])
+                     + code("max_connections") + " was reached. Each one was an error for whoever "
+                     "tried to connect"])
     rows += [
         [code("thread_cache_size"), html.escape(env.var("thread_cache_size", "?")),
          "Threads kept for reuse instead of being created per connection"],
@@ -3656,7 +3871,7 @@ def figure_format(key: str) -> Callable[[float], str]:
 def find_standouts(
         timeline: Timeline,
         ) -> list[tuple[str, str, Callable[[float], str], list[tuple[datetime, datetime, float, float]]]]:
-    """(label, usual level, format, [(first step, last step, highest, times usual)]) per figure.
+    """(label, usual level, format, [Stretch]) per figure.
 
     Usual is the median over the steps that had traffic, so an hour that was
     mostly overloaded has a high usual level, and the quiet edges do not lower it."""
@@ -3689,16 +3904,26 @@ def find_standouts(
         stretches = find_stretches(values, usual, limit, least, timeline.step)
         if stretches:
             show = figure_format(key)
-            if key == "cpu" and not timeline.cpu_exact:
-                label += " (approximate time)"
+            if key == "cpu":
+                notes = (["whole host"] if timeline.host_wide else []) + (
+                    ["approximate time"] if not timeline.cpu_exact else [])
+                label += f" ({', '.join(notes)})" if notes else ""
             found.append((label, show(usual), show, stretches))
     return found
 
 
+class Stretch(NamedTuple):
+    first: datetime
+    last: datetime
+    most: float         # the highest single step
+    times_usual: float  # that step against the usual level; 0 for a fixed limit
+    peak: datetime      # when the highest step was
+
+
 def find_stretches(values: dict[datetime, float], usual: float, limit: float | str, least: float,
-                   step: int) -> list[tuple[datetime, datetime, float, float]]:
-    """(first step, last step, highest, times usual) for each run of steps well above usual.
-    `limit` is times the usual level, or a level of its own such as ">=90"."""
+                   step: int) -> list[Stretch]:
+    """Each run of steps well above usual. `limit` is times the usual level, or a level of
+    its own such as ">=90"."""
     fixed = float(limit[2:]) if isinstance(limit, str) else None
     stretches: list[list] = []
     for moment, v in values.items():
@@ -3707,24 +3932,28 @@ def find_stretches(values: dict[datetime, float], usual: float, limit: float | s
         # One ordinary step does not end a stretch.
         if stretches and (moment - stretches[-1][1]).total_seconds() <= 2 * step:
             stretches[-1][1] = moment
-            stretches[-1][2] = max(stretches[-1][2], v)
+            if v > stretches[-1][2]:
+                stretches[-1][2:4] = [v, moment]
         else:
-            stretches.append([moment, moment, v])
-    return [(a, b, most, most / usual if usual and fixed is None else 0.0)
-            for a, b, most in stretches]
+            stretches.append([moment, moment, v, moment])
+    return [Stretch(a, b, most, most / usual if usual and fixed is None else 0.0, peak)
+            for a, b, most, peak in stretches]
 
 
-def stretches_text(stretches: list[tuple[datetime, datetime, float, float]], clock: str,
+def stretches_text(stretches: list[Stretch], clock: str,
                    show: Callable[[float], str], most_listed: int = 8) -> str:
-    kept = sorted(sorted(stretches, key=lambda x: -x[2])[:most_listed])
+    """A stretch of several steps gives its highest step and when it was, so that the
+    figure is not read as the level all the way through."""
+    kept = sorted(sorted(stretches, key=lambda x: -x.most)[:most_listed])
     cells = []
-    for first, last, most, times_usual in kept:
+    for first, last, most, times_usual, peak in kept:
         # Across midnight the clock carries the date; once is enough for a stretch in one day.
         end_clock = clock.split(" ")[-1] if " " in clock and first.date() == last.date() else clock
         when = first.strftime(clock) + ("" if first == last else f"–{last.strftime(end_clock)}")
         ratio = f", {times_usual:.1f}×" if 0 < times_usual < 100 else (
             ", over 100×" if times_usual else "")
-        cells.append(f"<strong>{when}</strong> ({show(most)}{ratio})")
+        top = show(most) if first == last else f"peak {show(most)} at {peak.strftime(end_clock)}"
+        cells.append(f"<strong>{when}</strong> ({top}{ratio})")
     more = len(stretches) - len(kept)
     return "; ".join(cells) + (f"; {more} lower" if more else "")
 
@@ -3738,9 +3967,10 @@ def render_standouts(timeline: Timeline, clock: str) -> str:
         rows.append([html.escape(label), html.escape(usual), stretches_text(stretches, clock, show)])
     lead = (
         f"Where a figure was well above its usual level, which is its median over each "
-        f"{step_text(timeline.step)} of the window that had traffic. In brackets, the highest "
-        "value and how many times the usual that is. Times name the first and last "
-        f"{step_text(timeline.step)}. Listed from 1.5 or 2 times the usual, and only where the "
+        f"{step_text(timeline.step)} of the window that had traffic. Times name the first and last "
+        f"{step_text(timeline.step)}. In brackets, the highest value, when "
+        "it was if the stretch is longer, and how many times the usual that is: the rest of "
+        "the stretch was lower. Listed from 1.5 or 2 times the usual, and only where the "
         "rise is more than a handful; CPU from 90%, checkpoint age from 75% and an open "
         "transaction from 30 seconds. A stretch is not a fault: more "
         "traffic, a scheduled job and an incident all show here. Where most of the window was "
@@ -3848,7 +4078,7 @@ def statement_loads_html(timeline: Timeline, names: dict[str, str], clock: str) 
         + (f", averaged over each {step_text(step)}" if step > 60 else "")
         + ". More calls is when a statement ran at least 1.5 times as often as usual (its median) "
         "and at least 10 more a minute: the application asked for more. Slower is when its mean "
-        "was at least 3 times its usual: the same work took longer. In brackets, the highest. A "
+        "was at least 3 times its usual: the same work took longer. In brackets, the highest minute and when it was. A "
         "statement that was outside the sampled list at times is judged only where it was in it."
         + (f" {plain} other statement{'s' if plain > 1 else ''} showed neither." if plain else "")
         + (f" {unjudged} were in the list too seldom to judge." if unjudged else "")
@@ -4055,7 +4285,55 @@ def render_timeline(window: Window, env: Env | None = None) -> str:
                           "Rows changed (undo entries)", "Session was"], rows)
             + (f'<p class="lead">{len(timeline.open_transactions) - 15} more, shorter ones are '
                "not listed.</p>" if len(timeline.open_transactions) > 15 else ""))
+    result += render_lock_waits(timeline, names, moment_clock, env)
     return result
+
+
+def render_lock_waits(timeline: Timeline, names: dict[str, str], clock: str,
+                      env: Env | None) -> str:
+    """What the sessions InnoDB caught waiting were waiting for, grouped by lock and
+    statement, with the transactions that held row locks at the time."""
+    if not timeline.lock_waits:
+        return ""
+    groups: dict[tuple[str, str], list[LockWait]] = {}
+    for wait in timeline.lock_waits:
+        groups.setdefault((wait.lock, wait.statement), []).append(wait)
+    rows = []
+    for (lock, statement), waits in sorted(groups.items(), key=lambda g: -len(g[1]))[:15]:
+        first, last = waits[0].moment, waits[-1].moment
+        per_sample: dict[datetime, int] = {}
+        for wait in waits:
+            per_sample[wait.moment] = per_sample.get(wait.moment, 0) + 1
+        waiting = {wait.thread for wait in waits}
+        holders = [f"thread {t.thread} ({t.account or '?'}, {human_count(t.row_locks)} row "
+                   f"lock{'s' if t.row_locks != 1 else ''})"
+                   for t in timeline.open_transactions
+                   if t.row_locks and t.thread not in waiting
+                   and t.started <= last and t.last_seen >= first][:3]
+        when = first.strftime(clock) + ("" if first == last else f" – {last.strftime(clock)}")
+        rows.append([html.escape(lock), names.get(statement) or code(short_statement(statement)),
+                     human_count(len(waits)), human_count(len(per_sample)),
+                     human_count(max(per_sample.values())),
+                     f"{max(w.seconds for w in waits):.1f} s", when,
+                     html.escape("; ".join(holders)) or "none seen"])
+    timeout = env.var("innodb_lock_wait_timeout", "") if env else ""
+    shown = env.var("innodb_status_output_locks", "") if env else ""
+    lead = (
+        "Sessions InnoDB showed waiting for a lock in its status samples, taken once a minute, "
+        "and the table and index they waited on. A sample catches only the waits going on at "
+        "that moment"
+        + (f", each of which lasts at most {code('innodb_lock_wait_timeout')} ({html.escape(timeout)} s "
+           "here, unless the session set less)" if timeout else "")
+        + "; <em>Row lock waits</em> in the timeline counts them all. InnoDB does not say who "
+        f"holds the lock unless {code('innodb_status_output_locks')} is ON"
+        + (f" (it is {html.escape(shown)} here)" if shown else "")
+        + ". The last column lists transactions that were open at the same time and held row "
+        "locks, from <em>Transactions held open</em>: likely holders, not proven ones.")
+    return ("<h3>Lock waits caught</h3>"
+            f'<p class="lead">{lead}</p>'
+            + table_html(["Waiting for", "Statement", "Sessions caught", "Samples",
+                          "Most at once", "Longest wait so far", "First and last seen",
+                          "Open with row locks then"], rows))
 
 
 def render_query_indicators(env: Env, charts_html: str, window: Window,
@@ -4718,8 +4996,27 @@ def render_schema(env: Env) -> str:
             return "none in the lists"
         return f"{len(scanned)} of {len(naming)}"
 
+    index_reads: dict[tuple[str, str], dict[str, float]] = {}
+    for r in env.table("pfs_index_reads"):
+        index_reads.setdefault((r.get("object_schema", ""), r.get("object_name", "")), {})[
+            r.get("index_name", "")] = number(r.get("count_fetch"))
+
+    def reads_by_key(schema: str, table: str, rows: float) -> str:
+        """Rows read through the primary key and with no index since the start, from
+        Performance Schema's per-index totals, which count prepared statements too."""
+        if not env.checked("pfs_index_reads"):
+            return "–"
+        reads = index_reads.get((schema, table), {})
+        by_key, none = reads.get("PRIMARY", 0.0), reads.get("", 0.0)
+        if not by_key and not none:
+            return "none read"
+        return (f"{human_count(by_key)} / {human_count(none)}"
+                + (f" ({none / rows:.1f} times the table)" if none and rows else ""))
+
     nosec = [[html.escape(r.get("table_schema", "")), code(r.get("table_name", "")),
               human_count(float(r.get("table_rows", 0) or 0)), r.get("size_mb", ""),
+              reads_by_key(r.get("table_schema", ""), r.get("table_name", ""),
+                           float(r.get("table_rows", 0) or 0)),
               scans_naming(r.get("table_name", ""))]
              for r in env.table("tables_without_secondary_index")]
 
@@ -4792,12 +5089,17 @@ def render_schema(env: Env) -> str:
           "6-byte row ID that is shared across all such tables, which becomes a write contention point.</p>"
         + table_html(["Database", "Table", "Rows"], nopk, "No InnoDB tables are missing a primary key.")
         + "<h3>Tables with no secondary index</h3>"
-        + '<p class="lead">Tables over 10,000 rows carrying only a primary key. That is fine '
-          "when every query finds its rows by the key; a query filtering on another column "
-          "scans the whole table. The last column counts the statements in Performance Schema's "
-          "top lists that name the table, and how many of them used no index (on this table or "
-          "another in the same statement).</p>"
-        + table_html(["Database", "Table", "Rows", "Size (MB)", "Statements naming it: no index"],
+        + '<p class="lead">Tables over 10,000 rows with no index but the primary key, if they '
+          "have one. That is fine when every query finds its rows by the key; a query filtering "
+          "on another column reads the whole table. Rows read since the start, through the "
+          "primary key and with no index, show which happened; they are Performance Schema's "
+          "per-index totals, which count every statement. The last column counts the "
+          "statements in Performance Schema's top lists that name the table, and how many of "
+          "them used no index (on this table or another in the same statement); prepared "
+          "statements are not in those lists.</p>"
+        + table_html(["Database", "Table", "Rows", "Size (MB)",
+                      "Rows read by primary key / with no index",
+                      "Statements naming it: no index"],
                      nosec,
                      "Every large table has at least one secondary index.")
         + "<h3>Redundant indexes</h3>"
