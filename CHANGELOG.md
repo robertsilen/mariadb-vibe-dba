@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 — 2026-12-18
 
 Gaps found by auditing a load-test server with problems planted on purpose.
 

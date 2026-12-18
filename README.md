@@ -45,7 +45,8 @@ columns, `CHECK` constraints — split into *in use* and *available but not in u
 ## What a report looks like
 
 These are from one hour of a test server under load, MariaDB 11.8 with problems planted on
-purpose, after an AI agent added its analysis.
+purpose, after an AI agent added its analysis. The whole report, 31 pages, is attached to the
+release as a PDF: [vibe-dba-sample-report.pdf](https://github.com/robertsilen/mariadb-vibe-dba/releases/download/v1.2.0/vibe-dba-sample-report.pdf).
 
 ![The top of a report: the server, the metrics window and the size of the samples, six summary tiles, and the AI agent's summary of the hour](docs/images/report-top.png)
 

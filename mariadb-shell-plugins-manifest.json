@@ -12,14 +12,14 @@
       "caption": "Vibe DBA collector",
       "moduleName": "vibe_dba",
       "description": "Collects configuration, schema and time-series counters from a MariaDB server for the Vibe DBA skill. Read-only towards the database. Also offered to AI agents as the MCP tool group vibe_dba.",
-      "latestVersion": "1.1.0",
+      "latestVersion": "1.2.0",
       "versions": [
         {
-          "version": "1.1.0",
+          "version": "1.2.0",
           "developmentStage": "preview",
           "shellVersionMin": "26.12.0",
           "urls": {
-            "community": "https://github.com/robertsilen/mariadb-vibe-dba/releases/download/v1.1.0/vibe_dba-1.1.0.zip"
+            "community": "https://github.com/robertsilen/mariadb-vibe-dba/releases/download/v1.2.0/vibe_dba-1.2.0.zip"
           }
         }
       ]

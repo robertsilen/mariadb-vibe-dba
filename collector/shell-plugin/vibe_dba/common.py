@@ -16,7 +16,7 @@ import tarfile
 from mysqlsh import DBError
 
 # The plugin version: plugins.update() compares it with the repository manifest.
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 COLLECTOR_VERSION = VERSION
 # The first shell whose MCP server serves plugin functions as tools.
 SHELL_VERSION_MIN = "26.12.0"
