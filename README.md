@@ -1,6 +1,6 @@
 # Vibe DBA
 
-*Last updated: 2026-12-06*
+*Last updated: 2026-12-18*
 
 **Audit a running MariaDB server.** Collect data from it, turn that into a report you
 can read, and have an AI agent add analysis on top.
@@ -41,6 +41,32 @@ GitHub; offline, its name shows instead.
 Section 8 is the part no generic MySQL tool produces: an inventory of MariaDB
 capabilities — system-versioned tables, sequences, `VECTOR` columns, `INET6`, invisible
 columns, `CHECK` constraints — split into *in use* and *available but not in use*.
+
+## What a report looks like
+
+These are from one hour of a test server under load, MariaDB 11.8 with problems planted on
+purpose, after an AI agent added its analysis.
+
+![The top of a report: the server, the metrics window and the size of the samples, six summary tiles, and the AI agent's summary of the hour](docs/images/report-top.png)
+
+*The top of the report. Everything in it is generated from the collected data, except the blue
+AI ANALYSIS boxes. Here the agent opens with the dominant problem, then tells the hour in order
+and says how sure it is of each step.*
+
+![Four charts: CPU, MariaDB threads, InnoDB checkpoint age and the InnoDB history list over one hour](docs/images/report-charts.png)
+
+*Four of the report's charts, sampled every second. The checkpoint age that stays near its
+limit from 23:49, and the history list that climbs until 00:02, are a table rebuild.*
+
+![The stretches when each figure stood well above its usual level, and a minute-by-minute timeline with the statements caught running](docs/images/report-timeline.png)
+
+*How the report shows time: the stretches when a figure stood well above its usual level, then
+a timeline, one row a minute, with the statements the process list caught running. S1, S2 and
+so on are numbered statements, listed in full further down.*
+
+![The AI agent's plan: fixes in order, each with its evidence and the SQL to run](docs/images/report-ai-plan.png)
+
+*The agent's plan: fixes in order, each with the evidence it rests on and what to run.*
 
 ## Four design decisions
 
