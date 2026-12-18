@@ -9,7 +9,7 @@ description: "Health check or audit a running MariaDB server. Use when the user 
 
 > **Requires:** a real MariaDB server the user can collect from, [MariaDB Shell](https://github.com/mariadb-corporation/mariadb-shell) 26.12.0 or later to run the collector plugin, and Python 3.9+ to generate the report. Assume MariaDB **11.8 LTS** unless the server reports otherwise — the report states the actual version, so use that.
 >
-> **Where the tools live:** the `collector/` directory **next to this file**, wherever this skill is installed. Work out that path before running anything — do not assume the current working directory. `README.md` beside this file documents every flag; read it rather than guessing.
+> **Where the tools live:** the `collector/` directory **next to this file**, wherever this skill is installed. Work out that path before running anything — do not assume the current working directory. `README.md` beside this file and `collector/README.md` explain the flags, and each script's `--help` lists all of them; read those rather than guessing.
 
 This skill produces an **audit of a specific server**, not advice about MariaDB in
 general. It runs a three-layer pipeline:

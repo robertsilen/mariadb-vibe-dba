@@ -3089,7 +3089,9 @@ def statements_on_schedule(job: CronJob, rows: list[dict[str, str]], count_key: 
     """Statements whose first and last execution both fall just after a run of the job.
 
     A statement that runs all the time can end on a scheduled minute by chance,
-    so it must also have run no more than a few times per scheduled run."""
+    so it must also have run no more than a few times per scheduled run. And one run by
+    hand twice, hours apart, can start just after a run both times, so it must have run
+    on at least a third of them: a job's own statement runs on most."""
     matched = []
     for r in rows:
         first, last = parse_timestamp(r.get("first_seen", "")), parse_timestamp(r.get("last_seen", ""))
@@ -3103,7 +3105,7 @@ def statements_on_schedule(job: CronJob, rows: list[dict[str, str]], count_key: 
         while probe <= last and runs < 100000:
             runs += job.runs_at(probe)
             probe += timedelta_seconds(60)
-        if runs and count <= 10 * runs:
+        if runs and runs <= 3 * count <= 30 * runs:
             matched.append(r)
     return matched
 
@@ -3562,8 +3564,10 @@ def render_connections(env: Env) -> str:
             + (f" at {html.escape(peak_time)}" if peak_time else "")
             + ". A higher " + code("max_connections") + " helps only if the server can run that "
             "many sessions at once. Often the cause is connections held open by slow statements "
-            "or locks, or an application with no connection pool; the error log in section 2 and "
-            "the charts in section 5 show when it happened.</p>")
+            "or locks, a client that opens connections and leaves them idle, or an application "
+            "with no connection pool. <em>Sessions by account</em> in section 5 shows whether the "
+            "sessions were running or idle; the error log in section 2 and the timeline show "
+            "when it happened.</p>")
     return table_html(["Setting / metric", "Value", "What it means"], rows) + note
 
 

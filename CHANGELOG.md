@@ -235,6 +235,15 @@ Found by a third blind test, on a new lab hour with the incidents at times nobod
 - The metrics window says how much the collector wrote for it, and the error log and slow
   log sections give each file's size.
 
+Found by a fourth blind test, three agents on a new lab hour:
+
+- A statement is listed against a cron job only if it ran on at least a third of the job's
+  runs. An `ALTER TABLE` run by hand twice, ten hours apart, each time just after a scheduled
+  run, was credited to the job, with "38 runs did not get this far".
+- When clients were refused at the connection limit, the report names a client leaving
+  connections idle as a cause, and points to *Sessions by account* to tell idle from running.
+- SKILL.md says where the flags are explained: both READMEs and each script's `--help`.
+
 ## 1.1.0 — 2026-12-06
 
 - The collector runs as two tools of the MariaDB MCP server,

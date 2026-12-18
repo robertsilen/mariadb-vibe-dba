@@ -581,5 +581,17 @@ class WindowSize(unittest.TestCase):
         self.assertNotIn("on disk", report.format_window_data(window))
 
 
+
+class CronMatch(unittest.TestCase):
+    def test_a_statement_run_twice_by_hand_is_not_the_jobs(self):
+        job = report.parse_crontabs("# /etc/cron.d/report\n*/15 * * * * root /usr/local/bin/report\n")[0]
+        rows = [{"statement": "ALTER TABLE t FORCE", "count_star": "2",
+                 "first_seen": "2026-12-17 23:46:30", "last_seen": "2026-12-18 09:46:40"},
+                {"statement": "REPLACE INTO stats SELECT", "count_star": "30",
+                 "first_seen": "2026-12-17 23:45:20", "last_seen": "2026-12-18 09:45:20"}]
+        matched = report.statements_on_schedule(job, rows, "count_star", lambda r: 30.0)
+        self.assertEqual([r["statement"] for r in matched], ["REPLACE INTO stats SELECT"])
+
+
 if __name__ == "__main__":
     unittest.main()
