@@ -570,5 +570,16 @@ class TableActivity(unittest.TestCase):
         self.assertTrue(all(v >= 0 for v in loads[0].rows["inserted"].values()))
 
 
+
+class WindowSize(unittest.TestCase):
+    def test_the_window_says_how_much_was_collected(self):
+        window = report.Window(start=report.parse_timestamp("2026-12-18_09-00-00"),
+                               stop=report.parse_timestamp("2026-12-18_10-00-00"),
+                               collected_bytes=5 * 1024 * 1024)
+        self.assertIn("5.0 MB of samples on disk", report.format_window_data(window))
+        window.collected_bytes = 0
+        self.assertNotIn("on disk", report.format_window_data(window))
+
+
 if __name__ == "__main__":
     unittest.main()

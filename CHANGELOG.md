@@ -232,6 +232,8 @@ Found by a third blind test, on a new lab hour with the incidents at times nobod
   (`table_io.out.gz`), and the report's new *Tables over time* lists when a table had far
   more rows read, inserted, updated or deleted than usual. They are counted where the storage
   engine is called, so prepared statements are in them.
+- The metrics window says how much the collector wrote for it, and the error log and slow
+  log sections give each file's size.
 
 ## 1.1.0 — 2026-12-06
 

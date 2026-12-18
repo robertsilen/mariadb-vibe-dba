@@ -228,6 +228,8 @@ class Timeline:
 class Window:
     start: datetime | None = None
     stop: datetime | None = None
+    # What the collector wrote for the window, on disk: how much this report rests on.
+    collected_bytes: int = 0
     # Statements the collector itself sent while sampling, and how many SQL
     # streams it sampled. Both feed the server's own counters, so they must be
     # taken out before the window is judged busy or quiet.
@@ -408,6 +410,7 @@ def read_window(metrics_dir: Path) -> Window:
     if stop and stop.exists():
         window.stop = parse_timestamp(stop.read_text(errors="replace"))
     window.collector_statements, window.collector_streams = count_collector_statements(metrics_dir)
+    window.collected_bytes = sum(f.stat().st_size for f in metrics_dir.rglob("*") if f.is_file())
     errors = find_metric(metrics_dir, "collector-errors.log")
     if errors and errors.exists():
         window.collector_errors = [line.strip() for line in
@@ -496,6 +499,14 @@ def format_window(window: Window) -> str:
     same_day = window.start.date() == window.stop.date()
     stop = window.stop.strftime("%H:%M:%S" if same_day else "%Y-%m-%d %H:%M:%S")
     return f"{start} to {stop} ({format_duration(window.duration_s)})"
+
+
+def format_window_data(window: Window) -> str:
+    """The window, and how much the collector wrote for it."""
+    text = format_window(window)
+    if window.collected_bytes:
+        text += f"; {human_bytes(window.collected_bytes)} of samples on disk"
+    return text
 
 
 def format_duration(seconds: float | None) -> str:
@@ -2322,7 +2333,7 @@ svg {{ width: 100%; height: 260px; display: block; }}
   <img class="logo logo-dark" src="{LOGO_URL_DARK}" alt="{LOGO_ALT}">
   <h1>{html.escape(REPORT_TITLE)}</h1>
   <div class="window">{html.escape(title_line)}</div>
-  <div class="sub">Metrics window: {html.escape(format_window(window))}</div>
+  <div class="sub">Metrics window: {html.escape(format_window_data(window))}</div>
   <div class="key">
     Everything here is mechanically generated from collected data unless labelled
     <span class="prov-chip prov-ai">AI ANALYSIS</span> or
@@ -2873,7 +2884,7 @@ def render_overview(env: Env, window: Window) -> str:
          + (f", {pool_versus_data(bp, usage.user_bytes)}" if usage and usage.user_bytes else "")
          + f"; {hit} read hit ratio"],
         ["Security findings", html.escape(sev_text)],
-        ["Metrics window", html.escape(format_window(window))],
+        ["Metrics window", html.escape(format_window_data(window))],
     ]
     return table_html(["Area", "Observation"], rows)
 
@@ -3299,6 +3310,7 @@ def render_error_log(env: Env) -> str:
 
     lead = (
         f'<p class="lead">{human_count(count("messages"))} messages in {code(source or "the error log")}'
+        + (f" ({human_bytes(number(meta['file_size']))})" if number(meta.get("file_size")) else "")
         + (f", {html.escape(stats.get('first', ''))} to {html.escape(stats.get('last', ''))}"
            if stats.get("first") else "")
         + f": {human_count(count('errors'))} errors, {human_count(count('warnings'))} warnings and "
@@ -4509,6 +4521,7 @@ def render_slow_log(env: Env, window: Window) -> str:
     lead = (
         f'<p class="lead">{human_count(number(meta.get("entries")))} entries in '
         f"{code(source)}"
+        + (f" ({human_bytes(number(meta['file_size']))})" if number(meta.get("file_size")) else "")
         + (f", {html.escape(meta.get('first', ''))} to {html.escape(meta.get('last', ''))}"
            if meta.get("first") else "")
         + f", grouped by statement shape with literals replaced by {code('?')}, ranked by total "
