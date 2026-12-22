@@ -15,6 +15,8 @@ import tarfile
 
 from mysqlsh import DBError
 
+from vibe_dba import redact
+
 # The plugin version: plugins.update() compares it with the repository manifest.
 VERSION = "1.2.0"
 COLLECTOR_VERSION = VERSION
@@ -103,13 +105,15 @@ class Context:
         # Output names are flat; never let one escape the output directory.
         return os.path.join(self.output_dir, os.path.basename(name))
 
+    # Everything collected is written by one of these, capture_file() or a stream in
+    # metrics.py, and each takes the passwords out first.
     def write(self, name, text):
         with open(self.path(name), "w", encoding="utf-8") as f:
-            f.write(text)
+            f.write(redact.text(text))
 
     def append(self, name, text):
         with open(self.path(name), "a", encoding="utf-8") as f:
-            f.write(text)
+            f.write(redact.text(text))
 
     def record_error(self, what, error):
         self.append("collector-errors.log", f"{what}: {error}\n")
@@ -179,8 +183,9 @@ class Context:
         except OSError as error:
             self.record_error(name, error)
             return
+        text = redact.text(data.decode("utf-8", "surrogateescape"))
         with open(self.path(name), "wb") as f:
-            f.write(data)
+            f.write(text.encode("utf-8", "surrogateescape"))
 
 
 def run_collectors(ctx, collectors, progress=None):

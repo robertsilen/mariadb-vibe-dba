@@ -428,6 +428,7 @@ def read_window(metrics_dir: Path) -> Window:
     if errors and errors.exists():
         window.collector_errors = [line.strip() for line in
                                    errors.read_text(errors="replace").splitlines() if line.strip()]
+    window.collector_errors = failed_samples(metrics_dir) + window.collector_errors
     status = find_metric(metrics_dir, "innodb_status.out.gz", "innodb_status.out")
     samples = []
     current: list[str] = []
@@ -440,6 +441,7 @@ def read_window(metrics_dir: Path) -> Window:
         current.append(line)
     if current:
         samples.append("".join(current))
+    samples = [text for text in samples if not re.match(r"ERROR[ :]", text)]
     window.innodb_status_samples = len(samples)
     window.deadlocks = merge_deadlocks(parse_deadlock(text) for text in samples)
     return window
@@ -453,8 +455,31 @@ COLLECTOR_SQL_STREAMS = (
     "innodb_status.out",
     "processlist.out",
     "statements.out",
+    "table_io.out",
     "replica_status.out",
 )
+
+
+def failed_samples(metrics_dir: Path) -> list[str]:
+    """A line for each SQL stream whose statement failed. The server's answer is then in the
+    stream itself, in place of the sample; collector-errors.log holds only the tools."""
+    lines = []
+    for name in COLLECTOR_SQL_STREAMS:
+        path = find_metric(metrics_dir, name + ".gz", name)
+        samples = failed = 0
+        error, first = "", False
+        for line in open_text(path):
+            if line.startswith("#TS"):
+                samples += 1
+                first = True
+            elif first:
+                first = False
+                if re.match(r"ERROR[ :]", line):
+                    failed += 1
+                    error = error or line.strip()
+        if failed:
+            lines.append(f"{name}: {error} ({failed:,} of {samples:,} samples)")
+    return lines
 
 
 def count_collector_statements(metrics_dir: Path) -> tuple[int, int]:
@@ -1011,7 +1036,8 @@ def innodb_metric_charts(samples: Samples) -> list[Chart]:
 _DEADLOCK_SECTION_END = re.compile(
     r"^(TRANSACTIONS|FILE I/O|INSERT BUFFER AND ADAPTIVE HASH INDEX|LOG|BUFFER POOL AND MEMORY|"
     r"ROW OPERATIONS|END OF INNODB MONITOR OUTPUT)$")
-_DEADLOCK_THREAD = re.compile(r"^MariaDB thread id \d+, OS thread handle \d+, query id \d+ (.*)$")
+# InnoDB said "MySQL thread id" until MariaDB 10.6.
+_DEADLOCK_THREAD = re.compile(r"^(?:MariaDB|MySQL) thread id \d+, OS thread handle \d+, query id \d+ (.*)$")
 _IP_ADDRESS = re.compile(r"^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F]*:[0-9a-fA-F:.]*)$")
 
 
@@ -1046,18 +1072,17 @@ def parse_deadlock(status: str) -> Deadlock | None:
     for line in lines[1:]:
         if _DEADLOCK_SECTION_END.match(line.strip()):
             break
-        if line.startswith("*** ("):
-            match = re.match(r"^\*\*\* \((\d+)\) TRANSACTION:", line)
-            if match:
-                tx = DeadlockTransaction()
-                deadlock.transactions.append(tx)
-                state, statement = "header", []
+        if re.match(r"^\*\*\* \(\d+\) TRANSACTION:", line):
+            tx = DeadlockTransaction()
+            deadlock.transactions.append(tx)
+            state, statement = "header", []
             continue
         if line.startswith("*** WE ROLL BACK TRANSACTION"):
             match = re.search(r"\((\d+)\)", line)
             deadlock.rolled_back = int(match.group(1)) if match else 0
             break
-        if line.startswith("*** WAITING FOR THIS LOCK"):
+        # "*** (1) WAITING FOR THIS LOCK" until MariaDB 10.6, without the number since.
+        if re.match(r"^\*\*\* (?:\(\d+\) )?WAITING FOR THIS LOCK", line):
             if tx is not None and statement and not tx.statement:
                 tx.statement = literal_free(" ".join(statement))
             state = "waiting"
@@ -1233,7 +1258,7 @@ def parse_open_transactions(
             locks = int(found.group(1)) if found else 0
             found = re.search(r"undo log entries (\d+)", line)
             undo = int(found.group(1)) if found else 0
-        match = re.match(r"^MariaDB thread id (\d+), .*?query id \d+ ?(.*)$", line)
+        match = re.match(r"^(?:MariaDB|MySQL) thread id (\d+), .*?query id \d+ ?(.*)$", line)
         if match:
             samples[-1][1].append((match.group(1), thread_account(match.group(2).split())[1],
                                    age, locks, undo))
@@ -1247,7 +1272,7 @@ _LOCK_WAITED = re.compile(r"^------- TRX HAS BEEN WAITING (\d+) (us|SEC) FOR THI
 def parse_lock_waits(path: Path | None) -> list[LockWait]:
     """Sessions waiting for a lock in the TRANSACTIONS section of each InnoDB status
     sample: a transaction marked LOCK WAIT, then its thread, its statement, how long it
-    had waited (microseconds in MariaDB 11, seconds before) and the lock it wanted. The
+    had waited (microseconds since MariaDB 10.6, seconds before) and the lock it wanted. The
     deadlock section prints its transactions without the leading dashes, so it is not read."""
     found: list[LockWait] = []
     moment: datetime | None = None
@@ -1270,7 +1295,7 @@ def parse_lock_waits(path: Path | None) -> list[LockWait]:
             state, thread, account, statement = "header", "", "", []
             continue
         if state == "header":
-            match = re.match(r"^MariaDB thread id (\d+), .*?query id \d+ ?(.*)$", line)
+            match = re.match(r"^(?:MariaDB|MySQL) thread id (\d+), .*?query id \d+ ?(.*)$", line)
             if match:
                 thread, account = match.group(1), thread_account(match.group(2).split())[1]
                 state = "statement"
@@ -2461,7 +2486,8 @@ def render_summary(window: Window, charts: list[Chart], env: Env) -> str:
         ("Tables", counts.get("base_tables", "?")),
         ("Data size", size),
         ("Metrics window", format_duration(window.duration_s) if window.duration_s else "none"),
-        ("Security findings", f"{len(findings)} ({worst})" if findings else "none"),
+        ("Security findings", f"{len(findings)} ({worst})" if findings
+         else "unknown" if env and unchecked_security(env) else "none"),
     ]
     cards = "".join(
         f'<div class="stat"><div class="label">{html.escape(label)}</div>'
@@ -2516,11 +2542,62 @@ class Env:
         return self.files.get(name, "").strip()
 
 
+def cell_number(row: dict[str, str], key: str) -> float:
+    """A number from a query result, where the server may have said NULL."""
+    try:
+        return float(row.get(key) or 0)
+    except ValueError:
+        return 0.0
+
+
 # Files that hold a bare key/value listing rather than a query result.
 ENV_KV_FILES = {
     "mariadb_variables": "variables",
     "mariadb_global_status": "status",
     "hardware": "hardware",
+}
+
+# Files whose content is a query's result under a title of their own.
+NATIVE_QUERY_FILES = ("native-duplicate-indexes", "native-show-grants")
+
+# The answers of SHOW statements, which need privileges of their own.
+SHOW_FILES = ("mariadb_replica_status", "mariadb_master_status", "mariadb_innodb_status")
+
+# What the report cannot say when a query failed, by the file it writes. A failed
+# query and an empty result look alike further down, and "nothing found" would be
+# a false all-clear.
+QUERY_SUBJECTS = {
+    "top10_large_tables": "The largest tables",
+    "data_usage_by_schema": "Size by database",
+    "data_usage_by_storage_engine": "Storage engines",
+    "tables_without_primarykey": "Tables without a primary key",
+    "tables_without_secondary_index": "Tables with no secondary index",
+    "mariadb_autoincrement_fill": "Auto-increment headroom",
+    "native-duplicate-indexes": "Redundant indexes",
+    "innodb_tablespaces": "Data size on disk",
+    "dataset": "Total size by information_schema",
+    "object_counts": "Number of databases, tables and rows",
+    "schemas_all": "Databases and their character sets",
+    "mariadb_features_in_use": "MariaDB features in use",
+    "mariadb_events": "Scheduled events",
+    "mariadb_trigger_files": "Triggers",
+    "pfs_statements_by_time": "Statements by total time",
+    "pfs_statements_by_rows_examined": "Statements examining the most rows",
+    "pfs_tmp_to_disk": "Statements creating temporary tables on disk",
+    "pfs_index_reads": "Rows read per index",
+    "mariadb_innodb_status": "The InnoDB status, with the latest deadlock",
+    "mariadb_replica_status": "Whether this server is a replica",
+    "mariadb_master_status": "The binary log position",
+    "slow_log_summary": "The slow query log",
+    "error_log_summary": "The error log",
+    "error_log_minutes": "The error log, minute by minute",
+    "non_local_root_accounts": "Security: root from other hosts",
+    "anonymous_accounts": "Security: anonymous accounts",
+    "security_accounts": "Security: the list of accounts",
+    "security_admin_grants": "Security: administrative privileges",
+    "security_shared_passwords": "Security: shared passwords",
+    "security_empty_passwords": "Security: accounts with no password",
+    "native-show-grants": "Security: what each account may do",
 }
 
 # Files worth keeping as raw text.
@@ -2587,6 +2664,10 @@ def load_env(root: Path | None) -> Env:
 
         if name in ENV_TEXT_FILES or len(raw) < 20000:
             env.files[name] = raw
+        if name in NATIVE_QUERY_FILES or name in SHOW_FILES:
+            found = [line for line in raw.splitlines() if line.strip() and not line.startswith("-----")]
+            if found and found[0].startswith("ERROR"):
+                env.errors[name] = found[0]
 
     return env
 
@@ -2719,14 +2800,16 @@ def section(number: str, title: str, lead: str, body: str) -> str:
 
 
 # MariaDB capabilities the feature section reports on. The collector returns
-# only what is in use; anything here that is absent is reported as available.
+# only what is in use; anything here that is absent is reported as available,
+# if the server is new enough: the first version in the tag decides.
 # Version tags follow the repository convention.
 ADOPTABLE_FEATURES: list[tuple[str, str, str]] = [
     ("System-versioned tables", "10.3+", "row history without triggers or audit tables"),
-    ("Sequences", "10.3+", "shared, gap-free counters independent of AUTO_INCREMENT"),
+    ("Sequences", "10.3+", "number generators several tables can share; like AUTO_INCREMENT, they can leave gaps"),
     ("VECTOR columns", "11.7+", "native vector storage for embeddings and semantic search"),
     ("Vector indexes", "11.7+", "approximate nearest-neighbour search"),
-    ("INET4/INET6/UUID columns", "10.5+ / 10.10+", "native types instead of VARCHAR"),
+    ("INET4/INET6/UUID columns", "10.5+ (INET6), 10.7+ (UUID), 10.10+ (INET4)",
+     "native types instead of VARCHAR"),
     ("JSON columns", "10.2+", "validated JSON with a json_valid() constraint"),
     ("CHECK constraints", "10.2+", "value rules enforced by the server"),
     ("Generated columns", "5.2+", "computed values stored or derived on read"),
@@ -2856,7 +2939,7 @@ def disk_usage(env: Env) -> DiskUsage | None:
     for r in env.table("data_usage_by_storage_engine"):
         if r.get("engine") not in ("InnoDB", "", "NULL"):
             try:
-                usage.other_engines_bytes += float(r.get("total_gb") or 0) * 1024 ** 3
+                usage.other_engines_bytes += cell_number(r, "total_gb") * 1024 ** 3
             except ValueError:
                 pass
     return usage
@@ -2921,6 +3004,27 @@ def recent_start_caveat(env: Env, window: Window) -> str:
             f"{html.escape(human_uptime(env.num('Uptime')))} and say little about its usual load.")
 
 
+def none_found(env: Env, name: str, text: str) -> str:
+    """The text for an empty table: `text`, unless the query behind it failed."""
+    if name in env.errors:
+        return f"Not known: the query failed on this server ({env.errors[name].rstrip('.')})."
+    return text
+
+
+def render_failed_queries(env: Env) -> str:
+    """The queries the server refused, so that silence below is not read as good news."""
+    rows = [[html.escape(QUERY_SUBJECTS[name]), html.escape(error)]
+            for name, error in sorted(env.errors.items()) if name in QUERY_SUBJECTS]
+    if not rows:
+        return ""
+    return (
+        "<h3>Not collected</h3>"
+        '<p class="caveat"><strong>The report has gaps:</strong> these queries failed on this '
+        "server. Where a section below shows nothing for one of them, it was not looked at; it "
+        "does not mean there is nothing to find.</p>"
+        + table_html(["Subject", "Error"], rows))
+
+
 def render_overview(env: Env, window: Window) -> str:
     uptime = env.num("Uptime")
     schemas = {r.get("object"): r.get("count", "0") for r in env.table("object_counts")}
@@ -2954,16 +3058,17 @@ def render_overview(env: Env, window: Window) -> str:
             if start_text(env, window) else "")],
         ["Databases", f"{schemas.get('schemas','?')} user "
                       f"database{'' if str(schemas.get('schemas')) == '1' else 's'}, {size_text}"],
-        ["Tables", f"{schemas.get('base_tables','?')} tables, ~{html.escape(human_count(float(schemas.get('estimated_rows', 0) or 0)))} rows"],
+        ["Tables", f"{schemas.get('base_tables','?')} tables, ~{html.escape(human_count(float(schemas.get('estimated_rows', 0) or 0)))} rows"
+         if schemas else "unknown"],
         ["Connections", f"peak {human_count(env.num('Max_used_connections'))} of {html.escape(env.var('max_connections','?'))} configured"],
         ["InnoDB buffer pool",
          f"{human_bytes(bp)}" + (f" ({pct(bp, ram)} of RAM)" if ram else "")
          + (f", {pool_versus_data(bp, usage.user_bytes)}" if usage and usage.user_bytes else "")
          + f"; {hit} read hit ratio"],
-        ["Security findings", html.escape(sev_text)],
+        ["Security findings", html.escape(sev_text) + unchecked_security(env)],
         ["Metrics window", html.escape(format_window_data(window))],
     ]
-    return table_html(["Area", "Observation"], rows)
+    return table_html(["Area", "Observation"], rows) + render_failed_queries(env)
 
 
 def render_workload_profile(env: Env, window: Window) -> str:
@@ -2981,6 +3086,9 @@ def render_workload_profile(env: Env, window: Window) -> str:
     note = (
         '<p class="caveat">These are cumulative counters since the last restart, not a '
         "measurement of current behaviour. Use the sampled charts in section 5 for that."
+        + (" There are more of them than statements received (" + human_count(env.num("Questions"))
+           + "), because those that triggers, stored routines and events run are counted too."
+           if 0 < env.num("Questions") * 1.05 < total else "")
         + recent_start_caveat(env, window) + "</p>"
     )
     return table_html(["Mix", "Statements", "Share"], rows) + note
@@ -3535,6 +3643,9 @@ def render_innodb(env: Env, window: Window) -> str:
          html.escape(f"{env.var('innodb_buffer_pool_dump_at_shutdown','?')} / {env.var('innodb_buffer_pool_load_at_startup','?')}"),
          "Whether the pool is saved and restored across restarts to avoid a cold cache"],
     ]
+    # One file since MariaDB 10.6; 10.4 has two by default, 10.5 one.
+    log_files = int(env.num("innodb_log_files_in_group", "variables")) or 1
+    log_size = env.num("innodb_log_file_size", "variables") * log_files
     durability = [
         [code("innodb_flush_log_at_trx_commit"), html.escape(env.var("innodb_flush_log_at_trx_commit", "?")),
          "1 flushes on every commit (full ACID); 2 can lose up to a second on OS crash"],
@@ -3544,7 +3655,8 @@ def render_innodb(env: Env, window: Window) -> str:
          "How InnoDB writes data and log files"],
         [code("innodb_doublewrite"), html.escape(env.var("innodb_doublewrite", "?")),
          "Guards against partially written pages during a crash"],
-        [code("innodb_log_file_size"), html.escape(human_bytes(env.num("innodb_log_file_size", "variables"))),
+        [code("innodb_log_file_size"), html.escape(human_bytes(env.num("innodb_log_file_size", "variables")))
+         + (f" in each of {log_files} files" if log_files > 1 else ""),
          "Redo log size; too small forces frequent checkpoint flushing"],
         [code("innodb_file_per_table"), html.escape(env.var("innodb_file_per_table", "?")),
          "Whether each table gets its own tablespace file"],
@@ -3560,7 +3672,6 @@ def render_innodb(env: Env, window: Window) -> str:
             "Redo written since the last checkpoint. Past 7/8 of the maximum, InnoDB flushes "
             "dirty pages as fast as it can; at the maximum, writes wait for a checkpoint"])
         if redo.peak_minute_bytes:
-            log_size = env.num("innodb_log_file_size", "variables")
             durability.append([
                 "Redo written, busiest minute",
                 html.escape(human_bytes(redo.peak_minute_bytes)
@@ -3636,17 +3747,23 @@ def render_deadlocks(env: Env, window: Window) -> str:
             cells.append(cell)
         rows.append([str(len(items)), html.escape(when), "<br>".join(cells)])
     samples = window.innodb_status_samples
+    # MariaDB 10.5 leaves the counter at 0 however many there are; 10.6 counts them.
+    unreliable = counted and total < len(found)
     lead = (
         '<p class="lead">'
-        + (f"{code('Innodb_deadlocks')} counts {human_count(total)} since the last restart. "
+        + (f"{code('Innodb_deadlocks')} reads {human_count(total)}, but InnoDB printed at least "
+           f"{len(found)}: this server does not keep the counter, so how many there were is not "
+           "known. " if unreliable else
+           f"{code('Innodb_deadlocks')} counts {human_count(total)} since the last restart. "
            if counted else "")
         + "Each deadlock rolled back one transaction, which the application had to retry or "
         "report as an error. InnoDB keeps only the latest one, "
         + (f"and the collector read it {samples} time{'s' if samples != 1 else ''} during the "
            f"metrics window. The {len(found)} distinct one{'s' if len(found) != 1 else ''} it "
            f"found {'are' if len(found) != 1 else 'is'} a sample, grouped by the statements "
-           "involved, with the minutes each kind was seen; the timeline's Deadlocks column counts "
-           "all of them minute by minute."
+           "involved, with the minutes each kind was seen"
+           + ("." if unreliable else
+              "; the timeline's Deadlocks column counts all of them minute by minute.")
            if samples else "so this is the one in the status read at collection time.")
         + "</p>")
     return ("<h3>Deadlocks</h3>" + lead
@@ -3723,16 +3840,23 @@ def render_connections(env: Env, window: Window | None = None) -> str:
     peak_time = env.status.get("Max_used_connections_time", "")
     refused = env.num("Connection_errors_max_connections")
     aborted = env.num("Aborted_connects")
+    # Connection_errors_max_connections counts only the attempts turned away before
+    # login. With one place left over the limit, the next login gets it, is refused
+    # with the same error 1040, and is counted in Aborted_connects alone: clients that
+    # try one at a time are all refused without the counter moving.
+    past_limit = bool(max_conn) and peak > max_conn
+    undercount = past_limit and aborted > refused
     rows = [
         ["Current connections", human_count(env.num("Threads_connected")),
          "Connections open when the collection ran"],
         ["Peak connections", f"{human_count(peak)}" + (f" ({pct(peak, max_conn)} of the limit)" if max_conn else "")
          + (f", at {html.escape(peak_time)}" if peak_time else ""),
          "Highest simultaneous connections since the last restart"
-         + (". One more than the limit: MariaDB keeps one connection for an account with the "
-            "CONNECTION ADMIN privilege (part of SUPER and ALL PRIVILEGES), and one was used. "
-            "If an application account holds that privilege, it can take the slot meant for "
-            "the administrator who would fix things" if max_conn and peak > max_conn else "")],
+         + (". One more than the limit: MariaDB lets one extra login in, so that an account with "
+            "the CONNECTION ADMIN privilege (part of SUPER and ALL PRIVILEGES) can still get in, "
+            "and refuses any other account once it has logged in. Either can have been the one "
+            "extra here. If an application account holds that privilege, it can take the place "
+            "meant for the administrator who would fix things" if past_limit else "")],
         [code("max_connections"), html.escape(env.var("max_connections", "?")),
          "Configured connection limit"],
     ]
@@ -3742,7 +3866,7 @@ def render_connections(env: Env, window: Window | None = None) -> str:
         rows.insert(2, [
             "Peak in the metrics window",
             f"{human_count(most)}, first at {at:%Y-%m-%d %H:%M}"
-            + (f"; at the limit in {plural(len(full) * window.timeline.step // 60, 'minute')} "
+            + (f"; at the limit in {span_text(len(full) * window.timeline.step)} "
                f"of the timeline, from {full[0]:%H:%M}" if full else ""),
             f"Highest {code('Threads_connected')} in any status sample of the window, and the "
             f"{step_text(window.timeline.step)} it was first reached. It also counts the server's "
@@ -3754,7 +3878,10 @@ def render_connections(env: Env, window: Window | None = None) -> str:
                         if in_window and "refused" in TIMELINE_MODES else ""),
                      "Connection attempts turned away with \"Too many connections\" because "
                      + code("max_connections") + " was reached. Each one was an error for whoever "
-                     "tried to connect"])
+                     "tried to connect"
+                     + (". Can be too low: MariaDB does not count here a login that took the one "
+                        "extra place and was then refused, only under Aborted connects"
+                        if undercount else "")])
     rows += [
         [code("thread_cache_size"), html.escape(env.var("thread_cache_size", "?")),
          "Threads kept for reuse instead of being created per connection"],
@@ -3783,7 +3910,22 @@ def render_connections(env: Env, window: Window | None = None) -> str:
             "with no connection pool. <em>Sessions by account</em> in section 5 shows whether the "
             "sessions were running or idle; the error log in section 2 and the timeline show "
             "when it happened.</p>")
+    elif undercount:
+        note = (
+            '<p class="caveat"><strong>The limit was reached:</strong> connections peaked at '
+            f"{human_count(peak)} of {human_count(max_conn)}"
+            + (f" at {html.escape(peak_time)}" if peak_time else "")
+            + f". How many clients were refused is not known: {human_count(aborted)} connection "
+            "attempts failed, and MariaDB does not tell those refused at the limit after logging "
+            "in from the ones with a wrong password."
+            + (" The error log in section 2 lists the wrong passwords."
+               if env.checked("error_log_summary") else "") + "</p>")
     return table_html(["Setting / metric", "Value", "What it means"], rows) + note
+
+
+def span_text(seconds: int) -> str:
+    """'2 minutes', or '30 seconds' for less than one."""
+    return f"{seconds} seconds" if seconds < 60 else plural(seconds // 60, "minute")
 
 
 def step_text(seconds: int) -> str:
@@ -3984,12 +4126,17 @@ LOADS_MAX = 20
 LOAD_CALLS_LEAST = 10.0
 
 
+def performance_schema_off(env: Env) -> bool:
+    """Its tables are there and empty then: no row means not measured, not zero."""
+    return env.var("performance_schema").upper() in ("OFF", "0")
+
+
 def prepared_note(env: Env | None) -> str:
     """Performance Schema does not count a prepared statement executed over the binary
     protocol (MDEV-38103), so its statement tables can miss most of a workload. Tried on
     MariaDB 11.8: a prepared UPDATE added nothing to the digest table, the same UPDATE as
     text did."""
-    if env is None:
+    if env is None or performance_schema_off(env):
         return ""
     executed, questions = env.num("Com_stmt_execute"), env.num("Questions")
     if not questions or executed < 0.05 * questions:
@@ -4026,7 +4173,7 @@ def statement_loads_html(timeline: Timeline, names: dict[str, str], clock: str) 
             "empty": "Performance Schema's statement totals came back empty, so the report cannot "
                      "say which statements rose in a stretch. Performance Schema is probably off "
                      "(it needs performance_schema=ON and a restart), or its digest table is "
-                     "disabled.",
+                     "disabled. If the collector was refused them, the note under Sampled metrics says so.",
         }.get(timeline.loads_state)
         return f'<h3>Statements over time</h3><p class="lead">{why}</p>' if why else ""
     step = max(60, timeline.step)
@@ -4197,6 +4344,8 @@ def render_timeline(window: Window, env: Env | None = None) -> str:
                "lock_waits": "row lock waits", "deadlocks": "deadlocks",
                "refused": "connections refused at max_connections",
                "aborted": "other failed connection attempts"}
+    if any(d.time and window.start and d.time >= window.start for d in window.deadlocks):
+        del sampled["deadlocks"]    # a counter that stayed at zero all the same (MariaDB 10.5)
     zero = [text for key, text in sampled.items() if not counter_used(key)
             and any(key in row.counters for row in timeline.rows.values())]
 
@@ -4217,6 +4366,8 @@ def render_timeline(window: Window, env: Env | None = None) -> str:
         "history list are the highest seen."
         + (f" The collector's own sampling is included: about {format_number(own)} statements/s "
            "and one running session." if own else "")
+        + (" Other failed connects can include clients refused at max_connections: MariaDB does "
+           "not count all of those as refused." if counter_used("aborted") else "")
         + (" Stayed at zero, so not shown: " + ", ".join(zero) + "." if zero else "")
         + ("" if timeline.exact else " These samples carry no time of their own, so the times are "
            "approximate.")
@@ -4714,7 +4865,8 @@ def render_digests(env: Env, window: Window) -> str:
                 for r in env.table("pfs_tmp_to_disk")[:10]]
     tmp_html = table_html(
         ["Schema", "Statement", "Executions", "Temp tables to disk"], tmp_rows,
-        "Performance Schema reported no statements using temporary tables.")
+        none_found(env, "pfs_tmp_to_disk",
+                   "Performance Schema reported no statements using temporary tables."))
     if any(r.get("statement", "").startswith("SHOW GLOBAL STATUS")
            and number(r.get("sum_created_tmp_disk_tables"))
            for r in env.table("pfs_tmp_to_disk")):
@@ -4722,6 +4874,10 @@ def render_digests(env: Env, window: Window) -> str:
             '<p class="caveat">' + code("SHOW GLOBAL STATUS") + " is the metrics collector sampling "
             "once a second, and each call writes a temporary table to disk. About one "
             + code("Created_tmp_disk_tables") + " per second in the charts is the collector's own.</p>")
+    if "pfs_statements_by_time" in env.errors:
+        return ("<h3>Statements by total time</h3>"
+                + table_html([], [], none_found(env, "pfs_statements_by_time", ""))
+                + "<h3>Statements creating temporary tables on disk</h3>" + tmp_html)
     if not env.checked("pfs_statements_by_time"):
         return (
             "<h3>Statements creating temporary tables on disk</h3>"
@@ -4894,9 +5050,10 @@ STREAM_LOSS = {
     "mpstat": "CPU per core",
     "iostat": "disk throughput and wait times",
     "diskstats": "disk reads and writes from the kernel",
-    "statements": "statements over time (Performance Schema may be off)",
+    "statements": "statements over time",
+    "table_io": "tables over time",
     "processlist": "what was running at each sample",
-    "innodb_status": "deadlocks and the InnoDB status samples",
+    "innodb_status": "the lock waits, open transactions and deadlocks of the window",
     "global_status": "every counter-based chart and the timeline",
     "innodb_metrics": "the InnoDB metrics charts",
 }
@@ -4922,6 +5079,10 @@ def collector_errors_note(window: Window) -> str:
         + (f"<p>And {more} more in collector-errors.log.</p>" if more > 0 else "")
         + ("<p>On the database host, the tools come from the sysstat package (mpstat, iostat) "
            "and procps (vmstat). Install them and collect again.</p>" if missing_tools else "")
+        + (f"<p>Without the {code('PROCESS')} privilege the process list, too, shows only the "
+           "collector's own sessions: the statements caught running and the sessions by account "
+           "below are not the server's.</p>"
+           if any("PROCESS privilege" in line for line in window.collector_errors) else "")
         + "</div>")
 
 
@@ -4961,26 +5122,29 @@ def render_schema(env: Env) -> str:
     size_headers = (["Database", "Total (GB)", "Data (GB)", "Index (GB)"]
                     + (["InnoDB on disk (GB)"] if usage else []))
     engines = [[html.escape(r.get("engine", "")), r.get("tables", ""), r.get("total_gb", "")]
-               for r in env.table("data_usage_by_storage_engine") if r.get("engine")]
+               # A view has no engine; older collectors counted views here.
+               for r in env.table("data_usage_by_storage_engine") if r.get("engine") not in ("", "NULL", None)]
     size_note = (
         '<p class="lead">Data and index sizes are what information_schema reports. It leaves out '
         "full-text indexes' auxiliary tables and vector indexes, and shows next to nothing for "
         "large columns stored off-page; the on-disk column is the tablespace files.</p>"
         if usage else "")
 
-    top_rows = env.table("top10_large_tables")
+    # The server's own views fill the list up when the account sees fewer than ten tables.
+    top_rows = [r for r in env.table("top10_large_tables")
+                if not r.get("tbl", "").startswith("information_schema.")]
     if usage:
         top_headers, top = largest_tables(top_rows, usage)
     else:
-        total_bytes = sum(float(r.get("total_gb", 0) or 0) for r in top_rows)
+        total_bytes = sum(cell_number(r, "total_gb") for r in top_rows)
         top_headers = ["Table", "Engine", "Rows", "Data (GB)", "Index (GB)", "Total (GB)", "Share"]
         top = [[code(r.get("tbl", "")), html.escape(r.get("engine", "")),
-                human_count(float(r.get("table_rows", 0) or 0)), r.get("data_gb", ""), r.get("index_gb", ""),
-                r.get("total_gb", ""), pct(float(r.get("total_gb", 0) or 0), total_bytes)]
+                human_count(cell_number(r, "table_rows")), r.get("data_gb", ""), r.get("index_gb", ""),
+                r.get("total_gb", ""), pct(cell_number(r, "total_gb"), total_bytes)]
                for r in top_rows]
 
     nopk = [[html.escape(r.get("table_schema", "")), code(r.get("table_name", "")),
-             human_count(float(r.get("table_rows", 0) or 0))]
+             human_count(cell_number(r, "table_rows"))]
             for r in env.table("tables_without_primarykey")]
     digests = digest_rows(env)
 
@@ -5004,7 +5168,7 @@ def render_schema(env: Env) -> str:
     def reads_by_key(schema: str, table: str, rows: float) -> str:
         """Rows read through the primary key and with no index since the start, from
         Performance Schema's per-index totals, which count prepared statements too."""
-        if not env.checked("pfs_index_reads"):
+        if not env.checked("pfs_index_reads") or performance_schema_off(env):
             return "–"
         reads = index_reads.get((schema, table), {})
         by_key, none = reads.get("PRIMARY", 0.0), reads.get("", 0.0)
@@ -5014,9 +5178,9 @@ def render_schema(env: Env) -> str:
                 + (f" ({none / rows:.1f} times the table)" if none and rows else ""))
 
     nosec = [[html.escape(r.get("table_schema", "")), code(r.get("table_name", "")),
-              human_count(float(r.get("table_rows", 0) or 0)), r.get("size_mb", ""),
+              human_count(cell_number(r, "table_rows")), r.get("size_mb", ""),
               reads_by_key(r.get("table_schema", ""), r.get("table_name", ""),
-                           float(r.get("table_rows", 0) or 0)),
+                           cell_number(r, "table_rows")),
               scans_naming(r.get("table_name", ""))]
              for r in env.table("tables_without_secondary_index")]
 
@@ -5024,7 +5188,7 @@ def render_schema(env: Env) -> str:
     for r in env.table("mariadb_autoincrement_fill"):
         col_type = r.get("column_type", "").lower()
         limit = integer_column_max(r.get("data_type", ""), col_type)
-        current = float(r.get("auto_increment", 0) or 0)
+        current = cell_number(r, "auto_increment")
         measured.append((current / limit if limit else -1.0, r, col_type, limit, current))
     measured.sort(key=lambda m: m[0], reverse=True)
     auto = [[html.escape(r.get("table_schema", "")), code(r.get("table_name", "")),
@@ -5068,15 +5232,17 @@ def render_schema(env: Env) -> str:
 
     return (
         "<h3>Databases</h3>"
-        + table_html(["Database", "Tables", "Character set", "Collation"], schemas)
+        + table_html(["Database", "Tables", "Character set", "Collation"], schemas,
+                     none_found(env, "schemas_all", ""))
         + ("<h3>Legacy character sets</h3>" + legacy_note
            + table_html(["Database", "Table", "Engine", "Character set", "Columns"], legacy)
            if legacy else "")
         + "<h3>Size by database</h3>"
         + size_note
-        + table_html(size_headers, sizes)
+        + table_html(size_headers, sizes, none_found(env, "data_usage_by_schema", ""))
         + "<h3>Storage engines</h3>"
-        + table_html(["Engine", "Tables", "Total (GB)"], engines)
+        + table_html(["Engine", "Tables", "Total (GB)"], engines,
+                     none_found(env, "data_usage_by_storage_engine", ""))
         + "<h3>Largest tables</h3>"
         + ('<p class="lead">A dash under Rows, Data or Index: information_schema did not list the '
            "table among its ten largest, because its own estimate was smaller. The files on disk "
@@ -5087,7 +5253,9 @@ def render_schema(env: Env) -> str:
         + "<h3>Tables without a primary key</h3>"
         + '<p class="lead">InnoDB clusters rows on the primary key. Without one it creates a hidden '
           "6-byte row ID that is shared across all such tables, which becomes a write contention point.</p>"
-        + table_html(["Database", "Table", "Rows"], nopk, "No InnoDB tables are missing a primary key.")
+        + table_html(["Database", "Table", "Rows"], nopk,
+                     none_found(env, "tables_without_primarykey",
+                                "No InnoDB tables are missing a primary key."))
         + "<h3>Tables with no secondary index</h3>"
         + '<p class="lead">Tables over 10,000 rows with no index but the primary key, if they '
           "have one. That is fine when every query finds its rows by the key; a query filtering "
@@ -5101,18 +5269,20 @@ def render_schema(env: Env) -> str:
                       "Rows read by primary key / with no index",
                       "Statements naming it: no index"],
                      nosec,
-                     "Every large table has at least one secondary index.")
+                     none_found(env, "tables_without_secondary_index",
+                                "Every large table has at least one secondary index."))
         + "<h3>Redundant indexes</h3>"
         + '<p class="lead">Indexes whose columns are the leading columns of another index of the '
           "same table. Every write maintains both, and the longer one serves the same lookups, "
           "so the shorter can usually be dropped.</p>"
         + table_html(["Database", "Table", "Index", "Covered by", "Columns", "Note"], redundant,
-                     "No index is covered by another." if env.text("native-duplicate-indexes")
+                     none_found(env, "native-duplicate-indexes", "No index is covered by another.")
+                     if env.text("native-duplicate-indexes")
                      else "This collection has no duplicate-index check.")
         + "<h3>Auto-increment headroom</h3>"
         + auto_note
         + table_html(["Database", "Table", "Column", "Type", "Next value", "Left", "Used"], auto,
-                     "No auto-increment columns found.")
+                     none_found(env, "mariadb_autoincrement_fill", "No auto-increment columns found."))
     )
 
 
@@ -5125,7 +5295,7 @@ def largest_tables(top_rows: list[dict[str, str]], usage: DiskUsage) -> tuple[li
     merged: dict[tuple[str, str], dict] = {}
     for r in top_rows:
         schema, _, table = r.get("tbl", "").partition(".")
-        merged[(schema, table)] = {"row": r, "reported": float(r.get("total_gb", 0) or 0) * gb}
+        merged[(schema, table)] = {"row": r, "reported": cell_number(r, "total_gb") * gb}
     for key, entry in sorted(usage.tables.items(), key=lambda item: -item[1]["bytes"])[:10]:
         merged.setdefault(key, {"row": {"engine": "InnoDB"}, "reported": 0.0})
     for key, item in merged.items():
@@ -5545,6 +5715,16 @@ def security_findings(env: Env) -> list[tuple[str, str]]:
     return findings
 
 
+SECURITY_QUERIES = ("anonymous_accounts", "non_local_root_accounts", "security_shared_passwords",
+                    "security_empty_passwords", "security_admin_grants")
+
+
+def unchecked_security(env: Env) -> str:
+    """' (2 checks failed)' when the server refused some of the queries behind the findings."""
+    failed = sum(name in env.errors for name in SECURITY_QUERIES)
+    return f" ({plural(failed, 'check')} failed, see Not collected)" if failed else ""
+
+
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 
@@ -5562,7 +5742,9 @@ def account_grants(env: Env) -> dict[tuple[str, str], list[str]]:
     grants: dict[tuple[str, str], list[str]] = {}
     current = None
     for line in env.text("native-show-grants").splitlines():
-        match = re.match(r"^##### SHOW GRANTS FOR '(.*)'@'(.*)' #####$", line)
+        # A role is asked for by name alone.
+        match = (re.match(r"^##### SHOW GRANTS FOR '(.*)'@'(.*)' #####$", line)
+                 or re.match(r"^##### SHOW GRANTS FOR '(.*)'() #####$", line))
         if match:
             current = tuple(m.replace("\\'", "'").replace("\\\\", "\\") for m in match.groups())
             grants[current] = []
@@ -5638,9 +5820,15 @@ def render_security(env: Env) -> str:
                 for r in env.table("security_accounts")]
     return (
         network
+        + ('<p class="caveat"><strong>Not checked:</strong> '
+           + html.escape(", ".join(QUERY_SUBJECTS[name].removeprefix("Security: ")
+                                   for name in SECURITY_QUERIES if name in env.errors))
+           + ". The queries failed on this server; see Not collected in section 1.</p>"
+           if unchecked_security(env) else "")
         + table_html(["#", "Severity", "Finding"], rows, "No security findings.")
         + "<h3>Accounts</h3>"
-        + table_html(["Account", "Auth plugin", "Is role", "Password expired"], accounts)
+        + table_html(["Account", "Auth plugin", "Is role", "Password expired"], accounts,
+                     none_found(env, "security_accounts", ""))
     )
 
 
@@ -5721,6 +5909,19 @@ def full_text_columns(env: Env, location: str) -> str:
     return f"{location} ({', '.join(columns)})" if columns else location
 
 
+def server_release(env: Env) -> tuple[int, int] | None:
+    """(major, minor) of the server, or None when the collection does not say."""
+    match = re.match(r"(\d+)\.(\d+)", env.var("version"))
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def in_release(since: str, release: tuple[int, int] | None) -> bool:
+    """Whether a feature tagged "11.7+" is in the server's release. Unknown counts as yes."""
+    match = re.match(r"(\d+)\.(\d+)\+", since)
+    return (release is None or match is None
+            or release >= (int(match.group(1)), int(match.group(2))))
+
+
 def render_features(env: Env) -> str:
     in_use: dict[str, list[str]] = {}
     for row in env.table("mariadb_features_in_use"):
@@ -5759,9 +5960,18 @@ def render_features(env: Env) -> str:
             shown += f" and {len(locations) - 6} more"
         used_rows.append([html.escape(name), str(len(locations)), shown])
 
+    release = server_release(env)
     unused_rows = [[html.escape(name), html.escape(version), html.escape(note)]
                    for name, version, note in ADOPTABLE_FEATURES
-                   if name not in in_use and name not in unverifiable]
+                   if name not in in_use and name not in unverifiable
+                   and in_release(version, release)
+                   and "mariadb_features_in_use" not in env.errors]
+    newer = [f"{name} ({version})" for name, version, _ in ADOPTABLE_FEATURES
+             if name not in in_use and not in_release(version, release)]
+    newer_html = (
+        '<p class="lead">Not in this server, which is MariaDB '
+        f"{release[0]}.{release[1]}: {html.escape(', '.join(newer))}.</p>"
+        if newer and release else "")
     hidden_rows = [[html.escape(name), html.escape(why)]
                    for name, why in unverifiable.items() if name not in in_use]
     hidden_html = (
@@ -5814,14 +6024,16 @@ def render_features(env: Env) -> str:
     return (
         "<h3>In use</h3>"
         + table_html(["Feature", "Count", "Where"], used_rows,
-                     "No MariaDB-specific features were detected.")
+                     none_found(env, "mariadb_features_in_use",
+                                "No MariaDB-specific features were detected."))
         + vector_html
         + events_html
         + "<h3>Available but not in use</h3>"
         + '<p class="lead">Capabilities this server supports that nothing currently uses. Not every one '
           "is worth adopting — this is an inventory, not a recommendation.</p>"
         + table_html(["Feature", "Available since", "What it gives you"], unused_rows,
-                     "Every tracked feature is in use.")
+                     none_found(env, "mariadb_features_in_use", "Every tracked feature is in use."))
+        + newer_html
         + hidden_html
     )
 
@@ -5833,8 +6045,12 @@ def render_replication(env: Env) -> str:
     if replica and "Slave_IO_State" in replica:
         parts.append("<h3>This server is a replica</h3><pre>" + html.escape(replica[:4000]) + "</pre>")
     else:
-        parts.append('<p class="none">Not configured as a replica.</p>')
-    if master and "File" in master:
+        parts.append(f'<p class="none">'
+                     f'{none_found(env, "mariadb_replica_status", "Not configured as a replica.")}</p>')
+    if "mariadb_master_status" in env.errors:
+        parts.append(f'<h3>Binary log position</h3><p class="none">'
+                     f'{none_found(env, "mariadb_master_status", "")}</p>')
+    elif master and "File" in master:
         parts.append("<h3>Binary log position</h3><pre>" + html.escape(master[:2000]) + "</pre>")
     elif env.var("log_bin", "OFF").upper() in ("OFF", "0"):
         parts.append(

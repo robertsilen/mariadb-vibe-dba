@@ -1,6 +1,6 @@
 # Vibe DBA
 
-*Last updated: 2026-12-18*
+*Last updated: 2026-12-21*
 
 **Audit a running MariaDB server.** Collect data from it, turn that into a report you
 can read, and have an AI agent add analysis on top.
@@ -216,6 +216,16 @@ mariadb-shell collector@localhost -- vibeDba collect-environment /tmp/collect
 mariadb-shell collector@localhost -- vibeDba collect-metrics /tmp/collect --duration=10m
 ```
 
+If the shell refuses to connect:
+
+- **Access denied for `'collector'@'::1'` or `'collector'@'127.0.0.1'`** — the server has
+  `skip_name_resolve` on, as the official Docker images do, and does not take a network
+  connection for `localhost`. Use the socket:
+  `mariadb-shell --socket=/run/mysqld/mysqld.sock --user=collector -- vibeDba …`
+- **TLS is required but the server does not support it** — MariaDB 10.11 and older have no
+  TLS until it is set up. On the server itself, add `--ssl-mode=DISABLED`. From another
+  machine, that sends everything collected over the network unencrypted.
+
 Run both. Metrics alone gives you charts with none of the schema, configuration,
 security or feature sections — which is where most findings come from. Each writes a
 `.tgz` beside its directory.
@@ -251,8 +261,21 @@ GRANT SELECT, PROCESS, REPLICATION CLIENT, SLAVE MONITOR, SHOW VIEW, SHOW DATABA
 
 `PROCESS` is needed for `SHOW ENGINE INNODB STATUS` and the processlist,
 `REPLICATION CLIENT` for `SHOW MASTER STATUS`, `SLAVE MONITOR` (10.5+) for
-`SHOW SLAVE STATUS`, and `SHOW VIEW` for view definitions. Missing privileges leave
-those sections reported as unavailable rather than failing the run.
+`SHOW SLAVE STATUS`, and `SHOW VIEW` for view definitions. A missing privilege does not
+fail the run: the report lists what could not be read, and why, under *Not collected* in
+section 1.
+
+### Versions
+
+Tested on MariaDB 10.6, 10.11, 11.4, 11.8 and 12.3, in the official Docker images: a full
+hour of load on 11.8 and 12.3, a few minutes on the others. Not tested on a real replica,
+on Galera or on MySQL.
+
+10.5 can be collected from another machine only, without the operating-system files and the
+logs, because MariaDB Shell does not run in its image (it needs glibc 2.34). On older
+versions `SLAVE MONITOR` does not exist, so the `GRANT` above fails.
+
+### What these grants cover
 
 Verified on 11.8: with exactly these grants the report is complete — schema, security,
 features, InnoDB status and replication all present. Triggers need the `TRIGGER`
@@ -303,6 +326,28 @@ status and processlist every minute, plus `vmstat`, `mpstat`, `iostat` and
 
 Output is plain text, one file per query, and gzipped streams with `#TS` timestamp
 markers. Readable without this tool.
+
+### Passwords are taken out, other sensitive data is not
+
+Passwords, password hashes and keys are replaced by `<removed>` before anything is
+written: in grants, option files, cron jobs, variables, statements and table options. The
+report still tells an account with a password from one without.
+
+What remains is sensitive all the same. Read through a collection or a report before you
+give it to anybody:
+
+- **Names** — host names, IP addresses, accounts, schemas, tables, columns and file paths,
+  and the machine's serial numbers and network addresses in the operating-system files.
+- **Values from your data** — statements caught running, in the process list and InnoDB
+  status, carry their literal values. So can the last 1,000 lines of the error log, and the
+  definitions of views, routines, triggers and events.
+- **Passwords in a form the collector does not know** — in a comment, as a plain argument
+  to a script in a cron job, or as the key in `AES_ENCRYPT()`.
+- **The server's weak points** — which accounts have no password or share one, and what
+  each may do.
+
+There is no option yet that masks names. Collections made with 1.2.0 or earlier hold the
+password hashes too.
 
 ## Who wrote what
 

@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import time
 
+from vibe_dba import redact
 from vibe_dba.common import timestamp
 
 # (file name, interval in seconds, statement, output mode)
@@ -87,6 +88,7 @@ class _Stream:
         except Exception as error:
             data = f"ERROR: {error}\n"
         if data:
+            data = redact.text(data)
             self.file.write(data if data.endswith("\n") else data + "\n")
 
 

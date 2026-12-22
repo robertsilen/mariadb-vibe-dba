@@ -142,6 +142,34 @@ Toolkit is not required: the `pt-summary`, `pt-mysql-summary`,
 `pt-duplicate-key-checker` and `pt-show-grants` roles are covered by the
 `native-*` collectors.
 
+## What is taken out
+
+Everything collected passes through `vibe_dba/redact.py` before it is written. It replaces
+a secret by `<removed>` and keeps what is around it:
+
+| Where | What |
+|---|---|
+| `mariadb_current_grants`, `native-show-grants` | The hash or authentication string of every plugin. `IDENTIFIED BY PASSWORD` and `IDENTIFIED VIA <plugin> USING` stay, so an account with a password still differs from one without. An empty string and the server's own `invalid` stay too |
+| `etc_*`, `included_*` | The value of password, passphrase, token and key options, `wsrep_sst_auth` and `file_key_management_filekey`, in commented-out lines too. From an `!includedir`, only the `*.cnf` files the server reads are copied |
+| `mariadb_variables` | `report_password`, which the server shows in clear text, and other variables that hold a secret |
+| `crontabs`, `cmdline`, `dmesg` | `--password=`, `-p<password>`, `MYSQL_PWD=` and similar variables, `curl -u user:<password>` |
+| Statements: the process list, InnoDB status, error log, events, routines and other definitions | `IDENTIFIED BY '...'`, `PASSWORD('...')`, `MASTER_PASSWORD='...'`, and a string given to anything whose name ends in password, secret or token |
+| Table options, any text | `scheme://user:<password>@host`, Spider's and CONNECT's password options |
+
+It knows where secrets are written, not what they look like, so these can remain:
+
+- a password in a comment, as a plain argument to a script in a cron job, under a name
+  that does not say what it is, or in a format of an application's own;
+- encryption keys written into statements or routines, as in `AES_ENCRYPT(name, 'key')`;
+- every other literal value in the process list, InnoDB status (with the rows of the last
+  deadlock), the error log's tail, and the definitions of views, routines, triggers and
+  events. The slow log summary and the statement digests hold none;
+- names: hosts, IP and network addresses, accounts, schemas, tables, columns and paths, and
+  serial numbers in `dmidecode` or `system_profiler_hardware`.
+
+When in doubt it takes out too much: a comparison such as `password <> 'x'` in a table
+definition loses its value too.
+
 ## Reports
 
 Create an HTML report from a collection directory or package:
@@ -166,4 +194,7 @@ For a one-off collector, add a `(name, enabled, function)` entry to `collectors(
 `shell-plugin/vibe_dba/environment.py`; entries run in order and a failure is logged to
 `collector-errors.log` without stopping the run. For a sampled stream, add an entry to
 `SQL_STREAMS` in `shell-plugin/vibe_dba/metrics.py`. Render query results with
-`ctx.query_text()`, which matches the `mariadb` client's formats.
+`ctx.query_text()`, which matches the `mariadb` client's formats. Write through
+`ctx.write()`, `ctx.capture_file()` or a stream, which take passwords out; if the new data
+holds secrets in another form, add it to `vibe_dba/redact.py` with a line in
+`tests/test_redact.py`.

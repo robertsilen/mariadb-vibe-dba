@@ -5,7 +5,7 @@ import os
 import platform
 import re
 
-from vibe_dba import errorlog, slowlog
+from vibe_dba import errorlog, redact, slowlog
 from vibe_dba.common import format_batch, quote_identifier
 
 
@@ -575,7 +575,7 @@ def collect_config_files(ctx):
                 content = f.read()
         except OSError:
             continue
-        ctx.write(candidate.strip("/").replace("/", "_"), content)
+        ctx.write(candidate.strip("/").replace("/", "_"), redact.config(content))
         _copy_includes(ctx, candidate, content)
 
     error_log = ctx.scalar("SELECT @@log_error")
@@ -601,7 +601,9 @@ def collect_error_log_summary(ctx, path):
         lines, read, size = errorlog.read_tail(path)
         meta["bytes_read"], meta["file_size"] = str(read), str(size)
         minutes = {}
-        columns, rows, stats = errorlog.summarize(lines, minutes=minutes)
+        # Before the summary, which takes quoted parts out itself: a statement quoted in a
+        # message has quotes of its own, and its password would be left outside them.
+        columns, rows, stats = errorlog.summarize(redact.lines(lines), minutes=minutes)
     except OSError as error:
         meta["error"] = str(error)
     else:
@@ -621,7 +623,8 @@ def _copy_includes(ctx, base_path, content):
     def capture(path):
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
-                ctx.write("included_" + path.lstrip("/").replace("/", "_"), f.read())
+                ctx.write("included_" + path.lstrip("/").replace("/", "_"),
+                          redact.config(f.read()))
         except OSError:
             pass
 
@@ -640,6 +643,10 @@ def _copy_includes(ctx, base_path, content):
             except OSError:
                 continue
             for entry in entries:
+                # The server reads only these. Anything else, such as an encryption key
+                # kept beside them, is not configuration.
+                if not entry.endswith(".cnf"):
+                    continue
                 path = os.path.join(fields[1], entry)
                 if os.path.isfile(path):
                     capture(path)
@@ -723,7 +730,9 @@ def collect_native_duplicate_indexes(ctx):
 def collect_native_grants(ctx):
     try:
         _, users = ctx.query(
-            "SELECT CONCAT(QUOTE(user),'@',QUOTE(host)) FROM mysql.user ORDER BY user, host")
+            # A role has no host, and asking for 'role'@'' is refused with error 1141.
+            "SELECT IF(is_role='Y', QUOTE(user), CONCAT(QUOTE(user),'@',QUOTE(host))) "
+            "FROM mysql.user ORDER BY user, host")
     except Exception as error:
         ctx.write("native-show-grants", f"\nERROR: {error}\n")
         return
@@ -742,8 +751,8 @@ ANALYSIS_QUERIES = (
     ("dataset", "SELECT CONCAT(ROUND(SUM(data_length)/(1024*1024*1024),2),'G') DATA, CONCAT(ROUND(SUM(index_length)/(1024*1024*1024),2),'G') INDEXES, CONCAT(ROUND((SUM(data_length)+SUM(index_length))/(1024*1024*1024),2),'G') TOTAL_SIZE FROM information_schema.TABLES"),
     ("top10_large_tables", "SELECT CONCAT(table_schema,'.',table_name) AS tbl, engine, table_rows, ROUND(data_length/1024/1024/1024,2) data_gb, ROUND(index_length/1024/1024/1024,2) index_gb, ROUND((data_length+index_length)/1024/1024/1024,2) total_gb FROM information_schema.TABLES ORDER BY data_length+index_length DESC LIMIT 10"),
     ("data_usage_by_schema", "SELECT table_schema, ROUND(SUM(data_length+index_length)/1024/1024/1024,2) total_gb, ROUND(SUM(data_length)/1024/1024/1024,2) data_gb, ROUND(SUM(index_length)/1024/1024/1024,2) index_gb FROM information_schema.tables WHERE table_schema NOT IN ('information_schema','mysql','performance_schema','sys') AND table_type <> 'VIEW' GROUP BY table_schema ORDER BY total_gb DESC"),
-    ("data_usage_by_storage_engine", "SELECT engine, COUNT(*) tables, ROUND(SUM(data_length)/1024/1024/1024,2) data_gb, ROUND(SUM(index_length)/1024/1024/1024,2) index_gb, ROUND(SUM(data_length+index_length)/1024/1024/1024,2) total_gb FROM information_schema.TABLES WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys') GROUP BY engine"),
-    ("tables_without_primarykey", "SELECT t.table_schema, t.table_name, t.table_rows FROM information_schema.tables t LEFT JOIN information_schema.statistics s ON t.table_schema=s.table_schema AND t.table_name=s.table_name AND s.index_name='PRIMARY' WHERE s.table_name IS NULL AND t.table_type='BASE TABLE' AND t.engine='InnoDB'"),
+    ("data_usage_by_storage_engine", "SELECT engine, COUNT(*) tables, ROUND(SUM(data_length)/1024/1024/1024,2) data_gb, ROUND(SUM(index_length)/1024/1024/1024,2) index_gb, ROUND(SUM(data_length+index_length)/1024/1024/1024,2) total_gb FROM information_schema.TABLES WHERE table_type IN ('BASE TABLE','SYSTEM VERSIONED') AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') GROUP BY engine"),
+    ("tables_without_primarykey", "SELECT t.table_schema, t.table_name, t.table_rows FROM information_schema.tables t LEFT JOIN information_schema.statistics s ON t.table_schema=s.table_schema AND t.table_name=s.table_name AND s.index_name='PRIMARY' WHERE s.table_name IS NULL AND t.table_type IN ('BASE TABLE','SYSTEM VERSIONED') AND t.engine='InnoDB'"),
     ("tables_with_partitions", "SELECT COUNT(*) partitions, table_schema, table_name, partition_expression FROM information_schema.PARTITIONS WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys') GROUP BY table_schema, table_name, partition_expression HAVING COUNT(*) > 1"),
     ("mariadb_autoincrement_fill", "SELECT c.table_schema, c.table_name, c.column_name, c.data_type, c.column_type, t.auto_increment FROM information_schema.columns c JOIN information_schema.tables t USING (table_schema, table_name) WHERE c.extra='auto_increment' AND c.table_schema NOT IN ('mysql','information_schema','performance_schema','sys') ORDER BY t.auto_increment DESC"),
     ("mariadb_full_text", "SELECT table_schema, table_name, index_name, column_name FROM information_schema.statistics WHERE index_type='FULLTEXT' ORDER BY table_schema, table_name, index_name, seq_in_index"),
@@ -777,8 +786,8 @@ ANALYSIS_QUERIES = (
 
     # Object inventory. Counts of things the schema dump contains only as DDL
     # text, plus schemas that hold no tables and so never appear in a size query.
-    ("object_counts", "SELECT 'schemas' AS object, COUNT(*) AS count FROM information_schema.schemata WHERE schema_name NOT IN ('mysql','information_schema','performance_schema','sys') UNION ALL SELECT 'base_tables', COUNT(*) FROM information_schema.tables WHERE table_type='BASE TABLE' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') UNION ALL SELECT 'views', COUNT(*) FROM information_schema.views WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys') UNION ALL SELECT 'routines', COUNT(*) FROM information_schema.routines WHERE routine_schema NOT IN ('mysql','sys') UNION ALL SELECT 'triggers_visible', COUNT(*) FROM information_schema.triggers WHERE trigger_schema NOT IN ('mysql','sys') UNION ALL SELECT 'events', COUNT(*) FROM mysql.event WHERE db NOT IN ('mysql','sys') UNION ALL SELECT 'sequences', COUNT(*) FROM information_schema.tables WHERE table_type='SEQUENCE' UNION ALL SELECT 'user_accounts', COUNT(*) FROM mysql.user UNION ALL SELECT 'estimated_rows', COALESCE(SUM(table_rows),0) FROM information_schema.tables WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys')"),
-    ("schemas_all", "SELECT s.schema_name, s.default_character_set_name, s.default_collation_name, COUNT(t.table_name) AS tables FROM information_schema.schemata s LEFT JOIN information_schema.tables t ON t.table_schema=s.schema_name AND t.table_type='BASE TABLE' WHERE s.schema_name NOT IN ('mysql','information_schema','performance_schema','sys') GROUP BY s.schema_name, s.default_character_set_name, s.default_collation_name ORDER BY s.schema_name"),
+    ("object_counts", "SELECT 'schemas' AS object, COUNT(*) AS count FROM information_schema.schemata WHERE schema_name NOT IN ('mysql','information_schema','performance_schema','sys') UNION ALL SELECT 'base_tables', COUNT(*) FROM information_schema.tables WHERE table_type IN ('BASE TABLE','SYSTEM VERSIONED') AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys') UNION ALL SELECT 'views', COUNT(*) FROM information_schema.views WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys') UNION ALL SELECT 'routines', COUNT(*) FROM information_schema.routines WHERE routine_schema NOT IN ('mysql','sys') UNION ALL SELECT 'triggers_visible', COUNT(*) FROM information_schema.triggers WHERE trigger_schema NOT IN ('mysql','sys') UNION ALL SELECT 'events', COUNT(*) FROM mysql.event WHERE db NOT IN ('mysql','sys') UNION ALL SELECT 'sequences', COUNT(*) FROM information_schema.tables WHERE table_type='SEQUENCE' UNION ALL SELECT 'user_accounts', COUNT(*) FROM mysql.user UNION ALL SELECT 'estimated_rows', COALESCE(SUM(table_rows),0) FROM information_schema.tables WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys')"),
+    ("schemas_all", "SELECT s.schema_name, s.default_character_set_name, s.default_collation_name, COUNT(t.table_name) AS tables FROM information_schema.schemata s LEFT JOIN information_schema.tables t ON t.table_schema=s.schema_name AND t.table_type IN ('BASE TABLE','SYSTEM VERSIONED') WHERE s.schema_name NOT IN ('mysql','information_schema','performance_schema','sys') GROUP BY s.schema_name, s.default_character_set_name, s.default_collation_name ORDER BY s.schema_name"),
 
     # MariaDB feature adoption. Returns only what is in use; the report derives
     # "available but not in use" by subtracting from the known feature list.
@@ -808,7 +817,7 @@ ANALYSIS_QUERIES = (
         "UNION ALL SELECT 'Non-InnoDB engines', CONCAT(table_schema,'.',table_name,' (',engine,')') FROM information_schema.tables WHERE engine NOT IN ('InnoDB') AND engine IS NOT NULL AND table_type='BASE TABLE' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys')"),
 
     # Tables large enough that a missing secondary index means full scans.
-    ("tables_without_secondary_index", "SELECT t.table_schema, t.table_name, t.table_rows, ROUND((t.data_length+t.index_length)/1024/1024,1) AS size_mb FROM information_schema.tables t WHERE t.table_type='BASE TABLE' AND t.table_schema NOT IN ('mysql','information_schema','performance_schema','sys') AND t.table_rows > 10000 AND NOT EXISTS (SELECT 1 FROM information_schema.statistics s WHERE s.table_schema=t.table_schema AND s.table_name=t.table_name AND s.index_name<>'PRIMARY') ORDER BY t.table_rows DESC"),
+    ("tables_without_secondary_index", "SELECT t.table_schema, t.table_name, t.table_rows, ROUND((t.data_length+t.index_length)/1024/1024,1) AS size_mb FROM information_schema.tables t WHERE t.table_type IN ('BASE TABLE','SYSTEM VERSIONED') AND t.table_schema NOT IN ('mysql','information_schema','performance_schema','sys') AND t.table_rows > 10000 AND NOT EXISTS (SELECT 1 FROM information_schema.statistics s WHERE s.table_schema=t.table_schema AND s.table_name=t.table_name AND s.index_name<>'PRIMARY') ORDER BY t.table_rows DESC"),
 
     # Security. mysql.user is a view over global_priv on MariaDB 10.4+.
     ("security_accounts", "SELECT user, host, plugin, password_expired, is_role FROM mysql.user ORDER BY user, host"),

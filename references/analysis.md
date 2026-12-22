@@ -115,7 +115,7 @@ large part of what the analysis is for.
 5. **A verified backup before anything risky.** If the report shows no binary log and
    no evidence of backups, that comes before tuning.
 6. **Version upgrade before features that need it.** Do not recommend `VECTOR`
-   (11.7+) or `UUID` columns (10.10+) to a server on 10.6 without saying an upgrade
+   (11.7+) or `UUID` columns (10.7+) to a server on 10.6 without saying an upgrade
    comes first.
 
 **Always state the cost:**

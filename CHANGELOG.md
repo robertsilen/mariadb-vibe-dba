@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+Passwords stay on the server. A collection held the password hash of every account:
+
+- The collector takes passwords, password hashes and keys out before it writes anything, and
+  puts `<removed>` in their place: the hashes in `SHOW GRANTS`, for every authentication
+  plugin; password options in option files, cron jobs and the kernel command line; the
+  `report_password` variable, which the server shows in clear text; and passwords in
+  statements, events, routines, table options and connection strings. The report's
+  security findings are the same, from new collections and from older ones.
+- Only the `*.cnf` files of an included configuration directory are copied, as only those
+  are read by the server. An encryption key file kept beside them was copied too.
+- The README lists what a collection still holds that is sensitive, such as names and
+  values from statements.
+- Collections made with 1.2.0 or earlier hold the hashes, and their reports can show a
+  password written in an event, a cron job or a table option. Keep them to yourself, or
+  collect again.
+
+Tested on MariaDB 10.6, 10.11, 11.4, 11.8 and 12.3, which showed statements in the report
+that were wrong:
+
+- A query that failed could read as good news, such as "No InnoDB tables are missing a
+  primary key", or a security finding could silently disappear. Section 1 now has a table,
+  *Not collected*, with what could not be read, why, and what is lost without it. That
+  covers metric queries too: without `PROCESS`, the process list shows only the
+  collector's own sessions.
+- "Refused at the limit: 0" while clients were getting "Too many connections". The server
+  counts only some refusals, and the report now says so.
+- "Not configured as a replica" was printed when the account was not allowed to ask.
+- System-versioned tables were left out of the table count and of the checks for a missing
+  primary key or secondary index. The collector asks for them now.
+- `SHOW GRANTS` for a role failed on every version.
+- The report crashed when the account could see only its own small database.
+- Features the server does not have, such as `VECTOR` on 10.6, were listed as available but
+  not in use, and sequences were called gap-free.
+- The InnoDB status of 10.5 and older is understood, and its deadlock counter, which stays
+  at 0, is no longer believed.
+- Smaller ones: views counted as engine "NULL", "at the limit in 0 minutes", and "none
+  read" for every table when Performance Schema is off.
+- The README says which versions are tested, and how to connect when the server has no TLS
+  or resolves no host names.
+
 Left over from the fourth blind test, where agents had to read the raw collection or
 misread the report:
 

@@ -531,6 +531,9 @@ class Prepared(unittest.TestCase):
         def num(self, name):
             return float(self.values.get(name, 0))
 
+        def var(self, name, default=""):
+            return self.values.get(name, default)
+
     def test_a_prepared_workload_is_named(self):
         note = report.prepared_note(self.Status(Com_stmt_execute=600, Questions=1000))
         self.assertIn("60% of the statements", note)
@@ -539,6 +542,10 @@ class Prepared(unittest.TestCase):
     def test_a_few_prepared_statements_are_not(self):
         self.assertEqual(report.prepared_note(self.Status(Com_stmt_execute=10, Questions=1000)), "")
         self.assertEqual(report.prepared_note(None), "")
+
+    def test_nothing_is_said_about_tables_that_are_off(self):
+        self.assertEqual(report.prepared_note(self.Status(
+            Com_stmt_execute=600, Questions=1000, performance_schema="OFF")), "")
 
 
 
@@ -667,12 +674,82 @@ class LockWaits(WithCollection):
         self.assertNotIn("page_stats", html_)
 
 
+    def test_10_5_says_mysql_thread_and_seconds(self):
+        self.collection.status(steady)
+        old = (INNODB_WAITS.replace("MariaDB thread id", "MySQL thread id")
+               .replace("WAITING 2145233 us FOR", "WAITING 2 SEC FOR"))
+        with gzip.open(self.collection.metrics / "innodb_status.out.gz", "wt") as f:
+            for minute in range(3):
+                f.write(stamp(START + timedelta(minutes=minute, seconds=1)) + old)
+        waits = self.collection.timeline().lock_waits
+        self.assertEqual([(w.thread, w.account, w.seconds) for w in waits[:1]],
+                         [("6973", "wikiapp", 2)])
+        opened = report.parse_open_transactions(self.collection.metrics / "innodb_status.out.gz")
+        self.assertIn("7115", [row[0] for row in opened[0][1]])
+
+
 class DeadlockMinutes(unittest.TestCase):
     def test_each_minute_once_with_its_count(self):
         times = [datetime(2026, 12, 17, 23, 59, 50), datetime(2026, 12, 18, 10, 5, 1),
                  datetime(2026, 12, 18, 10, 5, 40), datetime(2026, 12, 18, 10, 6, 2)]
         self.assertEqual(report.deadlock_minutes(times),
                          "2026-12-17 23:59, 2026-12-18 10:05 (2), 10:06")
+
+
+# As MariaDB 10.5.29 printed it, without the record dumps.
+DEADLOCK_10_5 = """
+------------------------
+LATEST DETECTED DEADLOCK
+------------------------
+2026-12-14 15:23:49 0xf0c525d1a100
+*** (1) TRANSACTION:
+TRANSACTION 59707, ACTIVE 0 sec starting index read
+mysql tables in use 1, locked 1
+LOCK WAIT 3 lock struct(s), heap size 1128, 2 row lock(s), undo log entries 2
+MySQL thread id 24, OS thread handle 264729533411584, query id 299000 172.20.0.1 web Updating
+UPDATE stock SET qty = qty + 1 WHERE id = 3
+*** (1) WAITING FOR THIS LOCK TO BE GRANTED:
+RECORD LOCKS space id 8 page no 95 n bits 152 index PRIMARY of table `shop`.`stock` trx id 59707 lock_mode X locks rec but not gap waiting
+Record lock, heap no 4 PHYSICAL RECORD: n_fields 7; compact format; info bits 0
+
+*** (2) TRANSACTION:
+TRANSACTION 59708, ACTIVE 0 sec starting index read
+mysql tables in use 1, locked 1
+3 lock struct(s), heap size 1128, 2 row lock(s), undo log entries 2
+MySQL thread id 25, OS thread handle 264729533718784, query id 299191 172.20.0.1 web Updating
+UPDATE stock SET qty = qty + 1 WHERE id = 2
+*** (2) HOLDS THE LOCK(S):
+RECORD LOCKS space id 8 page no 95 n bits 152 index PRIMARY of table `shop`.`stock` trx id 59708 lock_mode X locks rec but not gap
+Record lock, heap no 4 PHYSICAL RECORD: n_fields 7; compact format; info bits 0
+
+*** (2) WAITING FOR THIS LOCK TO BE GRANTED:
+RECORD LOCKS space id 8 page no 95 n bits 152 index PRIMARY of table `shop`.`stock` trx id 59708 lock_mode X locks rec but not gap waiting
+Record lock, heap no 3 PHYSICAL RECORD: n_fields 7; compact format; info bits 0
+
+*** WE ROLL BACK TRANSACTION (2)
+------------
+TRANSACTIONS
+------------
+"""
+
+
+class DeadlockBefore10_6(WithCollection):
+    def test_its_statements_accounts_and_locks_are_read(self):
+        deadlock = report.parse_deadlock(DEADLOCK_10_5)
+        lock = "lock_mode X locks rec but not gap on `shop`.`stock`, index PRIMARY"
+        self.assertEqual([(t.account, t.statement, t.waits_for) for t in deadlock.transactions],
+                         [("web@172.20.0.1", "UPDATE stock SET qty = qty + ? WHERE id = ?", lock)] * 2)
+        self.assertEqual(deadlock.rolled_back, 2)
+
+    def test_a_counter_that_stays_at_zero_is_not_believed(self):
+        self.collection.status(lambda second: {**steady(second), "Innodb_deadlocks": 0})
+        with gzip.open(self.collection.metrics / "innodb_status.out.gz", "wt") as f:
+            f.write(stamp(START + timedelta(minutes=5)) + DEADLOCK_10_5)
+        with open(self.collection.env / "mariadb_global_status", "a") as f:
+            f.write("Innodb_deadlocks\t0\n")
+        _, text = self.collection.render()
+        self.assertIn("Innodb_deadlocks reads 0, but InnoDB printed at least 1", text)
+        self.assertNotRegex(text, r"Stayed at zero, so not shown:[^.]*deadlocks")
 
 
 class ErrorMinutes(unittest.TestCase):
@@ -722,6 +799,32 @@ class WindowConnections(WithCollection):
                       "from 15:23", text)
         self.assertIn("600 of them in the metrics window", text)
 
+    def test_refusals_the_server_does_not_count_are_not_denied(self):
+        # 40 clients got error 1040 one at a time; the counter for it stayed at 0.
+        env = report.Env(variables={"max_connections": "30"},
+                         status={"Max_used_connections": "31", "Aborted_connects": "47",
+                                 "Connection_errors_max_connections": "0"})
+        text = report.html_to_text(report.render_connections(env))
+        self.assertIn("How many clients were refused is not known: 47 connection attempts failed", text)
+        self.assertIn("Can be too low", text)
+        env.status["Max_used_connections"] = "12"
+        text = report.html_to_text(report.render_connections(env))
+        self.assertNotIn("not known", text)
+        self.assertNotIn("Can be too low", text)
+
+    def test_less_than_a_minute_at_the_limit_is_not_none(self):
+        self.assertEqual([report.span_text(s) for s in (30, 60, 90, 180)],
+                         ["30 seconds", "1 minute", "1 minute", "3 minutes"])
+
+
+class TriggerStatements(unittest.TestCase):
+    def test_statements_run_by_triggers_are_explained(self):
+        def note(questions):
+            env = report.Env(status={"Com_select": "100", "Com_insert": "900", "Questions": questions})
+            return report.html_to_text(report.render_workload_profile(env, report.Window()))
+        self.assertIn("than statements received (550), because those that triggers", note("550"))
+        self.assertNotIn("triggers", note("1200"))
+
 
 class Container(unittest.TestCase):
     def test_an_overlay_root_is_a_container(self):
@@ -730,6 +833,140 @@ class Container(unittest.TestCase):
         self.assertEqual(report.in_container(env), "its root file system is overlay")
         env.files["mounts"] = "/dev/sda1 / ext4 rw 0 0\n"
         self.assertEqual(report.in_container(env), "")
+
+
+class FeaturesByVersion(unittest.TestCase):
+    def features(self, version):
+        env = report.Env(variables={"version": version},
+                         tables={"mariadb_features_in_use": [], "mariadb_events": [],
+                                 "mariadb_trigger_files": []},
+                         files={"mariadb_schema": "-- none"})
+        text = report.html_to_text(report.render_features(env))
+        listed, _, newer = text.partition("Not in this server")
+        return listed, newer
+
+    def test_a_feature_the_server_lacks_is_not_called_available(self):
+        listed, newer = self.features("10.6.28-MariaDB-ubu2204-log")
+        self.assertNotIn("VECTOR columns", listed)
+        self.assertNotIn("Vector indexes", listed)
+        self.assertIn("System-versioned tables", listed)
+        self.assertIn("which is MariaDB 10.6: VECTOR columns (11.7+), Vector indexes (11.7+).", newer)
+        self.assertIn("INET4/INET6/UUID columns", listed)       # INET6 is in 10.6
+        listed, newer = self.features("10.4.34-MariaDB")
+        self.assertNotIn("INET4/INET6/UUID columns", listed)
+
+    def test_a_new_server_has_them_all(self):
+        for version in ("11.8.10-MariaDB", "12.3.4-MariaDB-ubu2404-log", ""):
+            listed, newer = self.features(version)
+            self.assertIn("VECTOR columns", listed)
+            self.assertEqual(newer, "")
+
+
+class FailedQueries(WithCollection):
+    """A query the server refuses must not read as "nothing found"."""
+
+    def refuse(self, *names):
+        for name in names:
+            (self.collection.env / name).write_text(
+                "-----SELECT 1=====\nERROR 1054 (42S22): Unknown column 'x' in 'SELECT'\n")
+        (self.collection.env / "native-duplicate-indexes").write_text(
+            "----- duplicate or left-prefix covered indexes -----\n"
+            "ERROR 1142 (42000): SELECT command denied\n")
+        return self.collection.render()[1]
+
+    def test_the_report_says_what_it_could_not_look_at(self):
+        text = self.refuse("tables_without_primarykey", "mariadb_autoincrement_fill",
+                           "tables_without_secondary_index", "mariadb_features_in_use")
+        gaps = text.partition("### Not collected")[2].partition("### Workload profile")[0]
+        for subject in ("Tables without a primary key", "Auto-increment headroom",
+                        "Redundant indexes", "MariaDB features in use"):
+            self.assertIn(subject + " | ERROR 1", gaps)
+        for claim in ("No InnoDB tables are missing a primary key", "No auto-increment columns found",
+                      "No index is covered by another", "Every large table has at least one",
+                      "No MariaDB-specific features were detected", "Every tracked feature is in use",
+                      "row history without triggers"):
+            self.assertNotIn(claim, text)
+
+    def test_a_failed_security_check_is_not_a_pass(self):
+        text = self.refuse("non_local_root_accounts", "security_empty_passwords")
+        self.assertIn("(2 checks failed, see Not collected)", text)
+        self.assertIn("Not checked: root from other hosts, accounts with no password.", text)
+
+    def test_nothing_is_said_when_all_queries_ran(self):
+        text = self.collection.render()[1]
+        self.assertNotIn("Not collected", text)
+        self.assertNotIn("could not sample everything", text)
+
+    def test_a_server_that_would_not_say_is_not_called_no_replica(self):
+        (self.collection.env / "mariadb_replica_status").write_text(
+            "ERROR 1227: Access denied; you need (at least one of) the SLAVE MONITOR privilege(s) "
+            "for this operation\n")
+        text = self.collection.render()[1]
+        self.assertNotIn("Not configured as a replica", text)
+        self.assertIn("Whether this server is a replica | ERROR 1227", text)
+
+    def test_a_statement_that_fails_in_every_sample_is_reported(self):
+        # The collector writes the server's refusal into the stream, not into collector-errors.log.
+        self.collection.status(steady)
+        with gzip.open(self.collection.metrics / "innodb_status.out.gz", "wt") as f:
+            for minute in range(3):
+                f.write(stamp(START + timedelta(minutes=minute))
+                        + "ERROR 1227: Access denied; you need (at least one of) the PROCESS "
+                          "privilege(s) for this operation\n")
+        text = self.collection.render()[1]
+        self.assertRegex(text, r"innodb_status\.out: ERROR 1227: .*\(3 of 3 samples\)")
+        self.assertIn("shows only the collector's own sessions", text)
+
+    def test_sizes_that_are_null_do_not_stop_the_report(self):
+        # What an account that sees only its own database gets: the list of the ten largest
+        # tables fills up with the server's own views, which have no row count.
+        (self.collection.env / "top10_large_tables").write_text(tsv(
+            ("tbl", "engine", "table_rows", "data_gb", "index_gb", "total_gb"),
+            [("shop.orders", "InnoDB", 199800, "0.01", "0.01", "0.02"),
+             ("shop.gone", "NULL", "NULL", "NULL", "NULL", "NULL"),
+             ("information_schema.PARTITIONS", "Aria", "NULL", "0.00", "0.00", "0.00")]))
+        largest = self.collection.render()[1].partition("### Largest tables")[2][:300]
+        self.assertIn("shop.orders | InnoDB | 199,800", largest)
+        self.assertNotIn("information_schema", largest)
+
+
+class PerformanceSchemaOff(unittest.TestCase):
+    def test_reads_nobody_counted_are_not_none(self):
+        # With it off, the tables exist and are empty: the query runs and returns nothing.
+        def row(state):
+            env = report.Env(variables={"performance_schema": state},
+                             tables={"pfs_index_reads": [], "tables_without_secondary_index": [
+                                 {"table_schema": "shop", "table_name": "stock",
+                                  "table_rows": "34856", "size_mb": "4.0"}]})
+            return report.html_to_text(report.render_schema(env))
+        self.assertIn("stock | 34,856 | 4.0 | – |", row("OFF"))
+        self.assertIn("stock | 34,856 | 4.0 | none read |", row("ON"))
+
+
+class RedoLogFiles(unittest.TestCase):
+    def test_the_log_is_all_its_files(self):
+        # MariaDB 10.4 has two log files by default.
+        def text(files):
+            env = report.Env(variables={"innodb_log_file_size": str(48 * 1024 ** 2), **files})
+            window = report.Window(redo=report.RedoPressure(
+                peak_age=1e6, max_age=8e7, peak_time=None, peak_minute_bytes=24 * 1024 ** 2))
+            return report.html_to_text(report.render_innodb(env, window))
+        two = text({"innodb_log_files_in_group": "2"})
+        self.assertIn("48.0 MB in each of 2 files", two)
+        self.assertIn("the log holds 4.0 minutes", two)
+        self.assertIn("the log holds 2.0 minutes", text({}))
+
+
+class Roles(unittest.TestCase):
+    def test_a_role_has_grants_under_its_name(self):
+        env = report.Env(files={"native-show-grants":
+                                "##### SHOW GRANTS FOR 'reporting' #####\n"
+                                "GRANT SELECT ON `shop`.* TO `reporting`\n\n"
+                                "##### SHOW GRANTS FOR 'app'@'%' #####\n"
+                                "GRANT USAGE ON *.* TO `app`@`%`\n"})
+        self.assertEqual(report.account_grants(env),
+                         {("reporting", ""): ["GRANT SELECT ON `shop`.* TO `reporting`"],
+                          ("app", "%"): ["GRANT USAGE ON *.* TO `app`@`%`"]})
 
 
 if __name__ == "__main__":
