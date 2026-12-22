@@ -175,8 +175,8 @@ Install the plugin into the shell once (it needs MariaDB Shell 26.12.0 or later)
 collect through the shell's connection:
 
 ```sh
-mariadb-shell --py -e "plugins.repositories.add('https://raw.githubusercontent.com/robertsilen/mariadb-vibe-dba/main/mariadb-shell-plugins-manifest.json')"
-mariadb-shell --py -e "plugins.install('vibeDba')"
+mariadb-shell --no-defaults --py -e "plugins.repositories.add('https://raw.githubusercontent.com/robertsilen/mariadb-vibe-dba/main/mariadb-shell-plugins-manifest.json')"
+mariadb-shell --no-defaults --py -e "plugins.install('vibeDba')"
 
 mariadb-shell collector@localhost -- vibeDba collect-environment /tmp/collect
 mariadb-shell collector@localhost -- vibeDba collect-metrics /tmp/collect --duration=10m
@@ -205,8 +205,8 @@ is installed.
 ```sh
 ssh server
 curl -fsSL https://github.com/mariadb-corporation/mariadb-shell/raw/main/install.sh | bash
-mariadb-shell --py -e "plugins.repositories.add('https://raw.githubusercontent.com/robertsilen/mariadb-vibe-dba/main/mariadb-shell-plugins-manifest.json')"
-mariadb-shell --py -e "plugins.install('vibeDba')"
+mariadb-shell --no-defaults --py -e "plugins.repositories.add('https://raw.githubusercontent.com/robertsilen/mariadb-vibe-dba/main/mariadb-shell-plugins-manifest.json')"
+mariadb-shell --no-defaults --py -e "plugins.install('vibeDba')"
 ```
 
 **2. Collect.** Environment first — it takes seconds — then metrics over your window:

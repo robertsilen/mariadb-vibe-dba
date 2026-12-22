@@ -98,8 +98,8 @@ On a database server this skill is not installed on, install the plugin from its
 repository instead:
 
 ```sh
-mariadb-shell --py -e "plugins.repositories.add('https://raw.githubusercontent.com/robertsilen/mariadb-vibe-dba/main/mariadb-shell-plugins-manifest.json')"
-mariadb-shell --py -e "plugins.install('vibeDba')"
+mariadb-shell --no-defaults --py -e "plugins.repositories.add('https://raw.githubusercontent.com/robertsilen/mariadb-vibe-dba/main/mariadb-shell-plugins-manifest.json')"
+mariadb-shell --no-defaults --py -e "plugins.install('vibeDba')"
 ```
 
 Adding the repository asks the user to type `yes`, so hand that command over rather

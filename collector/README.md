@@ -12,13 +12,15 @@ says which version it needs. Install the shell, then the plugin from its reposit
 
 ```sh
 curl -fsSL https://github.com/mariadb-corporation/mariadb-shell/raw/main/install.sh | bash
-mariadb-shell --py -e "plugins.repositories.add('https://raw.githubusercontent.com/robertsilen/mariadb-vibe-dba/main/mariadb-shell-plugins-manifest.json')"
-mariadb-shell --py -e "plugins.install('vibeDba')"
+mariadb-shell --no-defaults --py -e "plugins.repositories.add('https://raw.githubusercontent.com/robertsilen/mariadb-vibe-dba/main/mariadb-shell-plugins-manifest.json')"
+mariadb-shell --no-defaults --py -e "plugins.install('vibeDba')"
 ```
 
 The installer writes to `~/.local` and needs no root. Adding the repository shows what
-it contains and asks you to type `yes`. `plugins.update('vibeDba')` fetches a newer
-version later, and `plugins.uninstall('vibeDba')` removes it.
+it contains and asks you to type `yes`. `--no-defaults` keeps the shell from logging in
+to a server first, which it does when your client settings hold a password.
+`plugins.update('vibeDba')` fetches a newer version later, and
+`plugins.uninstall('vibeDba')` removes it.
 
 From a checkout of this repository, link the plugin instead, so edits take effect at
 the next shell start:
