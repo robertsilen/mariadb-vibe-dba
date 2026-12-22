@@ -346,8 +346,7 @@ give it to anybody:
 - **The server's weak points** — which accounts have no password or share one, and what
   each may do.
 
-There is no option yet that masks names. Collections made with 1.2.0 or earlier hold the
-password hashes too.
+There is no option yet that masks names.
 
 ## Who wrote what
 

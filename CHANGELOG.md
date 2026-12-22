@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 — 2026-12-22
 
 Passwords stay on the server. A collection held the password hash of every account:
 
@@ -14,7 +14,7 @@ Passwords stay on the server. A collection held the password hash of every accou
   are read by the server. An encryption key file kept beside them was copied too.
 - The README lists what a collection still holds that is sensitive, such as names and
   values from statements.
-- Collections made with 1.2.0 or earlier hold the hashes, and their reports can show a
+- Collections made before 22 December 2026 hold the hashes, and their reports can show a
   password written in an event, a cron job or a table option. Keep them to yourself, or
   collect again.
 
@@ -64,8 +64,6 @@ misread the report:
   and with no index, from Performance Schema's per-index totals, which count prepared
   statements too. On the lab, `page_stats` was mostly read by its key but also scanned
   about twice, and `page_view_log`, which has no index at all, read 21 times over.
-
-## 1.2.0 — 2026-12-18
 
 Gaps found by auditing a load-test server with problems planted on purpose.
 
