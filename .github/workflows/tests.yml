@@ -27,13 +27,13 @@ jobs:
         python: ["3.9", "3.14"]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python }}
-      - run: python -W error::SyntaxWarning -m unittest discover -s collector/tests
+      # From the image, as the runners no longer offer the oldest version.
+      - run: >
+          docker run --rm -v "$PWD:/src" -w /src -e PYTHONDONTWRITEBYTECODE=1 python:${{ matrix.python }}
+          python -W error::SyntaxWarning -m unittest discover -s collector/tests
       - name: The plugin package builds, and the manifest is the one it writes
         run: |
-          python collector/scripts/build-plugin-package.py
+          python3 collector/scripts/build-plugin-package.py
           git diff --exit-code mariadb-shell-plugins-manifest.json
 
   server:

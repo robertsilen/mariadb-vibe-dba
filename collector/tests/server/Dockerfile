@@ -1,6 +1,9 @@
 # A MariaDB server to run the collector on: the official image, the tools the collector
 # calls, and MariaDB Shell. run.py builds it for each version and copies the plugin in.
 
+# Above the first FROM, or the one that uses it does not see it.
+ARG MARIADB_VERSION=12.3
+
 # The shell is a large download: once for all versions.
 FROM mariadb:12.3 AS shell
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates
@@ -9,7 +12,6 @@ RUN curl -fsSL https://github.com/mariadb-corporation/mariadb-shell/raw/main/ins
     | MARIADB_SHELL_TAG=${MARIADB_SHELL_TAG} MARIADB_SHELL_PREFIX=/opt/mariadb-shell \
       MARIADB_SHELL_BINDIR=/opt/mariadb-shell/bin sh
 
-ARG MARIADB_VERSION=12.3
 FROM mariadb:${MARIADB_VERSION}
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
