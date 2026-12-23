@@ -20,6 +20,5 @@ RUN apt-get update \
 COPY --from=shell /opt/mariadb-shell /opt/mariadb-shell
 RUN ln -s /opt/mariadb-shell/bin/mariadb-shell /usr/local/bin/ && mariadb-shell --version
 COPY server.cnf /etc/mysql/conf.d/server.cnf
-COPY schema.sql load.sh /test/
 RUN mkdir -p /var/log/mysql && chown mysql:mysql /var/log/mysql \
- && chmod 0644 /etc/mysql/conf.d/server.cnf && chmod 0755 /test/load.sh
+ && chmod 0644 /etc/mysql/conf.d/server.cnf

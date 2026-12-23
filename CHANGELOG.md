@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+In the repository, not yet in the released plugin. From a code review of the collector:
+
+- Only the user who collects can read the files. They were readable by every user on the
+  server, and in a shared `/tmp` someone else could have put a link where a file was to go.
+- The server stops a query of the collector after 60 seconds, 10 during a metrics window
+  (`queryTimeout`), and the collector waits at most 5 seconds for a locked table. There was no
+  limit before.
+- The check for redundant indexes took 4 minutes on a server with 3,000 tables, and now well
+  under a second. It no longer calls an index redundant when the other one holds only a part
+  of the column or sorts it the other way, or, for full-text indexes, has more columns.
+- After a server restart or a killed connection, a metrics collection connects again and goes
+  on. It used to write only errors for the rest of the window.
+- `vmstat`, `mpstat` and `iostat` end by themselves if the shell is killed. They could go on
+  writing until the disk was full.
+- A replica whose connections have names was reported as "Not configured as a replica".
+- A port on `localhost` that is an SSH tunnel or a container's no longer gives the report the
+  wrong machine's memory, processors and disks.
+- Two environment collections on the same day no longer end up in one directory.
+- One database dropped during the collection no longer costs the definitions of all others.
+- Accounts that log in through PAM are no longer said to share a password.
+- In the slow log, a statement after an "administrator command" got that command's time.
+- Triggers in databases with letters such as ö in their names are listed under the right name.
+- The error log's last lines are read from its end; the whole file was read before.
+- `cleanup` together with `package=false` is refused: it deleted the collection. The `name`
+  option can no longer point outside the output directory.
+- Tests on real servers: `collector/tests/server/run.py` starts a MariaDB version in a
+  container, collects under load and checks the files and the report. GitHub runs it at every
+  push on 10.6, 10.11, 11.4, 11.8, 12.3 and 13.1.
+
 ## 1.2.0 — 2026-12-22
 
 Passwords stay on the server. A collection held the password hash of every account:

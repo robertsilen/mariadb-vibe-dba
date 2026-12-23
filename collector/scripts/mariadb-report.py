@@ -4646,7 +4646,7 @@ def format_ms(ms: float) -> str:
 # high, and SHOW GLOBAL STATUS writes a temporary table to disk on every call.
 COLLECTOR_SAMPLES = (
     "SHOW GLOBAL STATUS", "SHOW ENGINE INNODB STATUS", "SHOW FULL PROCESSLIST",
-    "SHOW SLAVE STATUS",
+    "SHOW SLAVE STATUS", "SHOW ALL SLAVES STATUS",
     "SELECT NAME , `subsystem` , `count` , `enabled` FROM `information_schema` . `INNODB_METRICS`",
     "SELECT `digest` , SCHEMA_NAME , `SUBSTR` ( `digest_text`", "SELECT digest, schema_name, SUBSTR(digest_text",
 )
@@ -6043,7 +6043,7 @@ def render_replication(env: Env) -> str:
     master = env.text("mariadb_master_status")
     parts = []
     if replica and "Slave_IO_State" in replica:
-        parts.append("<h3>This server is a replica</h3><pre>" + html.escape(replica[:4000]) + "</pre>")
+        parts.append("<h3>This server is a replica</h3><pre>" + html.escape(replica[:20000]) + "</pre>")
     else:
         parts.append(f'<p class="none">'
                      f'{none_found(env, "mariadb_replica_status", "Not configured as a replica.")}</p>')

@@ -240,7 +240,7 @@ processlist and InnoDB status grow with the number of connections, and the schem
 definitions with the number of tables. It has not yet been measured on a large, busy
 server.
 
-**3. Bring it back and report:**
+**3. Bring it back and report.** Only the user who collected can read the files:
 
 ```sh
 scp 'server:/tmp/collect/*.tgz' collect/
@@ -263,7 +263,7 @@ GRANT SELECT, PROCESS, REPLICATION CLIENT, SLAVE MONITOR, SHOW VIEW, SHOW DATABA
 
 `PROCESS` is needed for `SHOW ENGINE INNODB STATUS` and the processlist,
 `REPLICATION CLIENT` for `SHOW MASTER STATUS`, `SLAVE MONITOR` (10.5+) for
-`SHOW SLAVE STATUS`, and `SHOW VIEW` for view definitions. A missing privilege does not
+`SHOW ALL SLAVES STATUS`, and `SHOW VIEW` for view definitions. A missing privilege does not
 fail the run: the report lists what could not be read, and why, under *Not collected* in
 section 1.
 
@@ -310,8 +310,11 @@ interval.
 ## What is collected
 
 **Read-only throughout**: `SELECT` and `SHOW` statements, plus reads of configuration
-and system files. Nothing is written and no setting is changed. Appendix B of every
-report states this, and the full query set is in the collector source.
+and system files. Nothing is written to the database and no server setting is changed. The
+collector limits its own session, so that a query of its own is stopped after a minute and
+does not wait long for a locked table. The files it writes are readable only by the user who
+runs it. Appendix B of every report states this, and the full query set is in the collector
+source.
 
 **Snapshot** — version and variables, global and InnoDB status, engines and plugins,
 replication status, schema structure (`SHOW CREATE` for every object), configuration files,

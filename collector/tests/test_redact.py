@@ -226,7 +226,7 @@ class Collected(unittest.TestCase):
                        f"'CREATE USER a IDENTIFIED BY '{SECRET}'', Internal error code: 1396\n"
                        "2026-12-21 10:00:01 6 [Warning] Access denied for user 'a'@'h' "
                        "(using password: YES)\n")
-        environment.collect_error_log_summary(self.context(), str(log))
+        environment.collect_error_log(self.context(), str(log))
         for name in ("error_log_summary", "error_log_minutes"):
             written = (self.out / name).read_text()
             self.assertNotIn(SECRET, written)
@@ -247,7 +247,7 @@ class Collected(unittest.TestCase):
         stream = metrics._Stream(ctx, "processlist.out.gz", 60,
                                  lambda _: f"Info: SET PASSWORD = PASSWORD('{SECRET}')\n")
         stream.write_sample(ctx)
-        stream.file.close()
+        stream.close()
         with gzip.open(self.out / "processlist.out.gz", "rt") as f:
             self.assertIn("Info: SET PASSWORD = PASSWORD('<removed>')\n", f.read())
 

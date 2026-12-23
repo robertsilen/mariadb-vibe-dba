@@ -49,27 +49,57 @@ def version():
     return common.VERSION
 
 
-def _prepare(output_dir, kind, name, options, session, task):
+def _query_timeout(options, default):
+    value = options.get("queryTimeout", default)
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        seconds = -1
+    if not 0 <= seconds < float("inf"):
+        raise Error(f"queryTimeout is a number of seconds, not {value!r}; 0 is no limit.")
+    return seconds
+
+
+def _prepare(output_dir, kind, name, options, session, task, query_timeout):
     if task is not None and not output_dir:
         raise Error("Give output_dir: the directory to write the collection "
                     "under.")
+    if options.get("cleanup", False) and not options.get("package", True):
+        raise Error("cleanup removes the directory and package=false writes no .tgz, "
+                    "so nothing would be left. Leave one of them out.")
     session, owned = common.open_collection_session(globals.shell, session)
+
+    def reconnect():
+        fresh = globals.shell.open_session()
+        common.set_limits(fresh, query_timeout)
+        return fresh
+
+    limits = {}
     try:
+        limits = common.set_limits(session, query_timeout)
         host_info = common.resolve_host_info(globals.shell, session,
                                              options.get("hostInfo", True))
-        ctx = common.Context(session, None, host_info,
-                             options.get("verbose", False))
-        name = name or common.server_hostname(ctx)
-        stamp = common.datestamp() if kind == "environment" else common.timestamp()
+        ctx = common.Context(session, None, host_info, options.get("verbose", False),
+                             reconnect if owned else None)
+        name = common.safe_name(name or common.server_hostname(ctx))
         ctx.output_dir = os.path.abspath(
-            os.path.join(output_dir or ".", f"{name}_{kind}_{stamp}"))
-        os.makedirs(ctx.output_dir, exist_ok=True)
+            os.path.join(output_dir or ".", f"{name}_{kind}_{common.timestamp()}"))
+        try:
+            common.make_private_dir(ctx.output_dir)
+        except FileExistsError:
+            raise Error(f"{ctx.output_dir} exists already; nothing was collected.")
     except BaseException:
-        if owned:
-            session.close()
+        _release(session, owned, limits)
         raise
-    ctx.owns_session = owned
+    ctx.owns_session, ctx.limits = owned, limits
     return ctx
+
+
+def _release(session, owned, limits):
+    if owned:
+        session.close()
+    else:
+        common.restore_limits(session, limits)
 
 
 def _finish(ctx, options):
@@ -91,8 +121,9 @@ def _finish(ctx, options):
 def collect_environment(output_dir=None, session=None, task=None, **options):
     """Collect a one-off snapshot of the server and its host.
 
-    Writes <output_dir>/<hostname>_environment_<date>/ and, by default, packages
-    it as a .tgz beside it. Only reads from the database.
+    Writes <output_dir>/<hostname>_environment_<timestamp>/ and, by default,
+    packages it as a .tgz beside it, both readable only by the user who runs
+    the shell. Only reads from the database.
 
     Args:
         output_dir (str): Directory to write the collection under. Default: the
@@ -107,6 +138,9 @@ def collect_environment(output_dir=None, session=None, task=None, **options):
         hostInfo (bool): Collect operating-system data (hardware, configuration
             files, error log). Only possible when the server runs on this host;
             skipped otherwise. Default true.
+        queryTimeout (float): Seconds after which the server stops a query of
+            the collector. What is then missing is listed in the report.
+            Default 60; 0 is no limit.
         package (bool): Write a .tgz of the collection. Default true.
         cleanup (bool): Remove the collection directory afterwards, keeping
             only the .tgz. Default false.
@@ -116,7 +150,8 @@ def collect_environment(output_dir=None, session=None, task=None, **options):
         The path written (the .tgz when packaged), whether operating-system
         data was collected, and whether any collector failed.
     """
-    ctx = _prepare(output_dir, "environment", None, options, session, task)
+    ctx = _prepare(output_dir, "environment", None, options, session, task,
+                   _query_timeout(options, 60))
     print(f"Collecting environment into {ctx.output_dir}")
     progress = None
     if task is not None:
@@ -129,8 +164,7 @@ def collect_environment(output_dir=None, session=None, task=None, **options):
         common.run_collectors(ctx, environment.collectors(ctx), progress)
         ctx.write("collection_stop", common.timestamp() + "\n")
     finally:
-        if ctx.owns_session:
-            ctx.session.close()
+        _release(ctx.session, ctx.owns_session, ctx.limits)
     return _finish(ctx, options)
 
 
@@ -141,9 +175,9 @@ def collect_metrics(output_dir=None, session=None, task=None, **options):
     """Sample server and host counters over a time window.
 
     Writes <output_dir>/<name>_metrics_<timestamp>/ and, by default, packages
-    it as a .tgz beside it. Global status and InnoDB metrics are sampled every
-    second, InnoDB status and the process list every minute. Only reads from
-    the database.
+    it as a .tgz beside it, both readable only by the user who runs the shell.
+    Global status and InnoDB metrics are sampled every second, InnoDB status and
+    the process list every minute. Only reads from the database.
 
     The window must contain the behaviour being investigated: if the problem
     happens at 17:00, collect across 17:00. Under 5 minutes is too short to
@@ -169,8 +203,10 @@ def collect_metrics(output_dir=None, session=None, task=None, **options):
         hostInfo (bool): Also sample vmstat, mpstat, iostat and /proc/diskstats.
             Only possible when the server runs on this host; skipped otherwise.
             Default true.
-        replication (bool): Also sample SHOW SLAVE STATUS every second.
+        replication (bool): Also sample SHOW ALL SLAVES STATUS every second.
             Default false.
+        queryTimeout (float): Seconds after which the server stops a query of
+            the collector. Default 10; 0 is no limit.
         package (bool): Write a .tgz of the collection. Default true.
         cleanup (bool): Remove the collection directory afterwards, keeping
             only the .tgz. Default false.
@@ -190,7 +226,7 @@ def collect_metrics(output_dir=None, session=None, task=None, **options):
         raise Error("An agent cannot stop a collection with Ctrl-C: give a "
                     "fixed duration, such as 10m.")
     ctx = _prepare(output_dir, "metrics", options.get("name"), options,
-                   session, task)
+                   session, task, _query_timeout(options, 10))
     window = "until Ctrl-C" if seconds is None else f"for {duration}"
     print(f"Writing metrics to {ctx.output_dir} {window}")
     try:
@@ -200,8 +236,7 @@ def collect_metrics(output_dir=None, session=None, task=None, **options):
                                       options.get("replication", False), task)
         ctx.write("collection_stop", _now() + "\n")
     finally:
-        if ctx.owns_session:
-            ctx.session.close()
+        _release(ctx.session, ctx.owns_session, ctx.limits)
     if interrupted and seconds is not None:
         print("Interrupted before the window ended; the shorter window is kept.")
     result = _finish(ctx, options)

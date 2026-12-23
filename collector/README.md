@@ -49,14 +49,26 @@ wrote, whether operating-system data was collected, and whether any collector fa
 
 | Argument or option | Default | |
 |---|---|---|
-| output directory | current directory | Each run writes `<host>_environment_<date>/` or `<name>_metrics_<timestamp>/` under it |
+| output directory | current directory | Each run writes `<host>_environment_<timestamp>/` or `<name>_metrics_<timestamp>/` under it |
 | `duration` | `5m` | Metrics only. `10m`, `1h30m`, `90s`, plain minutes, or `ctrlc` |
 | `hostInfo` | `true` | Collect OS data. Skipped automatically when the server is not on this host |
-| `replication` | `false` | Metrics only. Also sample `SHOW SLAVE STATUS` every second |
+| `replication` | `false` | Metrics only. Also sample `SHOW ALL SLAVES STATUS` every second |
+| `queryTimeout` | `60`, metrics `10` | Seconds after which the server stops a query of the collector. `0` is no limit |
 | `name` | server hostname | Metrics only. Name used in the output directory |
 | `package` | `true` | Write a `.tgz` beside the directory |
-| `cleanup` | `false` | Remove the directory, keeping only the `.tgz` |
+| `cleanup` | `false` | Remove the directory, keeping only the `.tgz`. Refused together with `package=false` |
 | `verbose` | `false` | Print each collector as it runs |
+
+Only the user who runs the shell can read what it writes: the directory has mode 0700, the
+files and the `.tgz` 0600. Collect as the user who will fetch the package, or change its
+owner afterwards.
+
+The collector sets two limits for its own session and changes no other setting.
+`max_statement_time` is the `queryTimeout` above, and `lock_wait_timeout` is 5 seconds, so
+that it does not queue behind an `ALTER TABLE`. A lower limit the server already has stays.
+What a stopped query leaves out is listed in the report under *Not collected*. If the server
+restarts during a metrics window, or someone kills the connection, the collector connects
+again and goes on; over MCP it cannot, as the connection is the MCP server's.
 
 `duration='ctrlc'` only works from Python mode: the command-line integration (`--`)
 does not pass Ctrl-C to plugins, and an agent cannot send one, so give it a fixed
@@ -110,9 +122,10 @@ release, so `plugins.update()` sees it, together with the version in
 host, for example when the repository moves.
 
 OS data is read from the host the shell runs on, so it only describes the database
-server when the two are the same machine. The plugin decides from the connection (a
-socket or `localhost`) and by comparing `@@hostname` with this host; when the server is
-remote it skips OS data and says so. A `collector` file in each output records the
+server when the two are the same machine. The plugin takes them to be the same when it is
+connected through a socket, when `@@hostname` is this host's name, or, for `localhost`,
+when the server's data directory exists here: a port on `localhost` alone can be an SSH
+tunnel or a container's. Otherwise it skips OS data and says so. A `collector` file in each output records the
 plugin and shell versions and whether OS data was collected.
 
 ## What it collects
@@ -213,5 +226,6 @@ up for the purpose. They answer the collector's queries themselves, so they cann
 a server refuses one. `tests/server/run.py` does: it starts the MariaDB version you name in a
 container, collects under a small load as the account in the main README and as one that may
 see a single database, and checks the files and the reports, with passwords planted to see
-that none come out. GitHub runs both at every push, the second on every maintained long-term
+that none come out. It also kills the collector's connection and has the server stop its
+queries. GitHub runs both at every push, the second on every maintained long-term
 version, 10.6 and the newest rolling release.

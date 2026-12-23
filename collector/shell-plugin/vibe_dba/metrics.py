@@ -10,6 +10,7 @@ child processes writing plain files, which are compressed when the window ends.
 """
 
 import gzip
+import math
 import os
 import re
 import shutil
@@ -17,7 +18,7 @@ import subprocess
 import time
 
 from vibe_dba import redact
-from vibe_dba.common import timestamp
+from vibe_dba.common import open_private, timestamp
 
 # (file name, interval in seconds, statement, output mode)
 SQL_STREAMS = (
@@ -47,13 +48,18 @@ SQL_STREAMS = (
      "AND count_star > 0 ORDER BY count_star DESC LIMIT 200",
      "batch"),
 )
-REPLICATION_STREAM = ("replica_status.out.gz", 1, "SHOW SLAVE STATUS", "plain")
+# ALL: without it, a replica whose connections have names shows nothing.
+REPLICATION_STREAM = ("replica_status.out.gz", 1, "SHOW ALL SLAVES STATUS", "plain")
 
 OS_COMMANDS = (
     ("mpstat.out.gz", ["mpstat", "1"]),
     ("vmstat.out.gz", ["vmstat", "1"]),
     ("iostat.out.gz", ["iostat", "-mx", "1"]),
 )
+# The tools are stopped when the window ends. If the shell is killed nobody does that, so
+# they also get a number of samples: the window and a margin, or two days until Ctrl-C.
+OS_MARGIN = 60
+OS_LONGEST = 2 * 24 * 3600
 
 _UNITS = {"h": 3600, "m": 60, "s": 1, "ms": 0.001}
 
@@ -76,7 +82,9 @@ class _Stream:
     def __init__(self, ctx, name, every, sample):
         self.every = every
         self.sample = sample
-        self.file = gzip.open(ctx.path(name), "wt", encoding="utf-8")
+        self.name = name
+        self.raw = open_private(ctx.path(name), "wb")
+        self.file = gzip.open(self.raw, "wt", encoding="utf-8")
         self.due = 0.0
 
     def write_sample(self, ctx):
@@ -91,6 +99,12 @@ class _Stream:
             data = redact.text(data)
             self.file.write(data if data.endswith("\n") else data + "\n")
 
+    def close(self):
+        try:
+            self.file.close()
+        finally:
+            self.raw.close()
+
 
 def _sql_sampler(sql, mode):
     return lambda ctx: ctx.query_text(sql, mode)
@@ -101,16 +115,17 @@ def _read_diskstats(ctx):
         return f.read()
 
 
-def _start_os_commands(ctx):
+def _start_os_commands(ctx, seconds):
+    samples = OS_LONGEST if seconds is None else math.ceil(seconds) + OS_MARGIN
     procs = []
     for name, args in OS_COMMANDS:
         if shutil.which(args[0]) is None:
             ctx.record_error(name, f'executable file not found in $PATH: "{args[0]}"')
             continue
         raw = ctx.path(name[:-3])  # vmstat.out, compressed at the end
-        out = open(raw, "wb")
+        out = open_private(raw, "wb")
         try:
-            proc = subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT,
+            proc = subprocess.Popen(args + [str(samples)], stdout=out, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL)
         except OSError as error:
             out.close()
@@ -120,19 +135,42 @@ def _start_os_commands(ctx):
     return procs
 
 
+def _finish_files(ctx, procs, streams):
+    """Stop the tools first, whatever happens to the files after: a full disk makes closing
+    a stream fail, and they would go on writing."""
+    _stop_os_commands(procs)
+    failed = None
+    for finish in [stream.close for stream in streams] + [
+            lambda raw=raw: _compress(raw) for _, _, raw in procs]:
+        try:
+            finish()
+        except OSError as error:
+            failed = error
+    if failed is not None:
+        print(f"Some files are cut short: {failed}")
+        try:
+            ctx.record_error("the end of the files", failed)
+        except OSError:
+            pass
+
+
 def _stop_os_commands(procs):
     for proc, _, _ in procs:
         proc.terminate()
-    for proc, out, raw in procs:
+    for proc, out, _ in procs:
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
         out.close()
-        with open(raw, "rb") as src, gzip.open(raw + ".gz", "wb") as dst:
-            shutil.copyfileobj(src, dst)
-        os.remove(raw)
+
+
+def _compress(raw):
+    with open(raw, "rb") as src, open_private(raw + ".gz", "wb") as packed, \
+            gzip.open(packed, "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    os.remove(raw)
 
 
 def collect(ctx, seconds, replication, task=None):
@@ -153,7 +191,7 @@ def collect(ctx, seconds, replication, task=None):
 
     procs = []
     if ctx.host_info:
-        procs = _start_os_commands(ctx)
+        procs = _start_os_commands(ctx, seconds)
         if os.path.exists("/proc/diskstats"):
             streams.append(_Stream(ctx, "diskstats.out.gz", 1, _read_diskstats))
 
@@ -186,6 +224,8 @@ def collect(ctx, seconds, replication, task=None):
                 total = "" if end is None else f" of {int(seconds) // 60}"
                 print(f"  {elapsed}{total} minutes collected", flush=True)
                 next_progress += 60
+                for stream in streams:  # what a killed collection leaves is then complete
+                    stream.file.flush()
             wake = min(s.due for s in streams)
             if end is not None:
                 wake = min(wake, end)
@@ -193,7 +233,5 @@ def collect(ctx, seconds, replication, task=None):
     except stop_on:
         interrupted = True
     finally:
-        for stream in streams:
-            stream.file.close()
-        _stop_os_commands(procs)
+        _finish_files(ctx, procs, streams)
     return interrupted

@@ -1,12 +1,16 @@
 -- What the report has to find, and passwords the collector has to leave out: each secret
 -- contains ZZPLANT, which run.py searches the collection for.
+SET NAMES utf8mb4;
 CREATE DATABASE shop CHARACTER SET utf8mb4;
-CREATE DATABASE `odd name`;
+-- The server writes the folder of this one as k@1ip@0020@0lr.
+CREATE DATABASE `köp år` CHARACTER SET utf8mb4;
+CREATE TABLE `köp år`.rad (id INT NOT NULL PRIMARY KEY, antal INT);
+CREATE TRIGGER `köp år`.rad_bi BEFORE INSERT ON `köp år`.rad FOR EACH ROW SET NEW.antal = IFNULL(NEW.antal, 1);
 USE shop;
 CREATE TABLE customer (id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, name VARCHAR(80) NOT NULL,
   email VARCHAR(120), city VARCHAR(40), prefs JSON, addr INET6, note VARCHAR(100) INVISIBLE DEFAULT 'x',
   name_len INT AS (CHAR_LENGTH(name)) VIRTUAL, CHECK (CHAR_LENGTH(name) > 0),
-  KEY city (city), KEY city_name (city, name));
+  KEY city (city), KEY city_name (city, name), KEY email10 (email(10)), KEY email (email));
 CREATE TABLE orders (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, customer_id INT UNSIGNED NOT NULL,
   status VARCHAR(10) NOT NULL DEFAULT 'new', total DECIMAL(10,2), created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   KEY (customer_id));
@@ -40,6 +44,8 @@ CREATE USER 'nopass'@'%';
 CREATE ROLE reporting; GRANT SELECT ON shop.* TO reporting;
 CREATE EVENT set_password ON SCHEDULE EVERY 1 DAY STARTS NOW() + INTERVAL 1 DAY
   DO SET PASSWORD FOR 'web'@'%' = PASSWORD('ZZPLANT-event');
+-- A replica whose connection has a name, which SHOW SLAVE STATUS does not show.
+CHANGE MASTER 'primary1' TO MASTER_HOST='127.0.0.9', MASTER_USER='repl', MASTER_PASSWORD='ZZPLANT-repl';
 -- The account the README describes, and one that may see very little.
 CREATE USER 'collector'@'localhost' IDENTIFIED BY 'ZZPLANT-collector';
 GRANT SELECT, PROCESS, REPLICATION CLIENT, SLAVE MONITOR, SHOW VIEW, SHOW DATABASES

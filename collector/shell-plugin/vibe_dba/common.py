@@ -8,10 +8,12 @@ what a person reading the raw files expects.
 
 import datetime
 import os
+import re
 import shutil
 import socket
 import subprocess
 import tarfile
+import time
 
 from mysqlsh import DBError
 
@@ -28,12 +30,29 @@ def timestamp():
     return datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 
 
-def datestamp():
-    return datetime.datetime.now().strftime("%Y-%m-%d")
+def safe_name(name):
+    """A name that is one part of a path: an agent, or the server, may have chosen it."""
+    return re.sub(r"[^\w.-]", "_", str(name)).lstrip(".")[:100] or "server"
 
 
 def quote_identifier(name):
     return "`" + str(name).replace("`", "``") + "`"
+
+
+# ---------------------------------------------------------------------------
+# Files only their owner can read: a collection holds statements, accounts and the schema
+# ---------------------------------------------------------------------------
+
+
+def make_private_dir(path):
+    """Create `path`, which must not exist: in a shared /tmp someone else could have made
+    it, or a link with its name, before."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.mkdir(path, 0o700)
+
+
+def open_private(path, mode="w", **kwargs):
+    return open(path, mode, opener=lambda p, flags: os.open(p, flags, 0o600), **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -90,12 +109,52 @@ def format_error(error):
 # ---------------------------------------------------------------------------
 
 
+# The server or the network ended the connection: 1927 is a KILL.
+LOST_CONNECTION = (1927, 2006, 2013, 2055)
+# Seconds a statement waits for a table that someone is altering. The server's own default
+# is a day.
+LOCK_WAIT = 5
+
+
+def set_limits(session, seconds):
+    """Have the server stop this session's statements after `seconds`, and return the
+    values the variables had, for restore_limits()."""
+    before = {}
+    for name, value in (("max_statement_time", seconds), ("lock_wait_timeout", LOCK_WAIT)):
+        try:
+            old = float(session.run_sql(f"SELECT @@SESSION.{name}").fetch_one()[0])
+            if 0 < old <= value or old == value:
+                continue
+            session.run_sql(f"SET SESSION {name} = {_literal(value)}")
+        except DBError:
+            continue  # MySQL has no max_statement_time
+        before[name] = old
+    return before
+
+
+def _literal(number):
+    # lock_wait_timeout takes no decimals.
+    return int(number) if number == int(number) else number
+
+
+def restore_limits(session, before):
+    for name, value in before.items():
+        try:
+            session.run_sql(f"SET SESSION {name} = {_literal(value)}")
+        except DBError:
+            pass
+
+
 class Context:
-    def __init__(self, session, output_dir, host_info, verbose):
+    def __init__(self, session, output_dir, host_info, verbose, reconnect=None):
         self.session = session
         self.output_dir = output_dir
         self.host_info = host_info
         self.verbose = verbose
+        # Opens a new session like the first. None when the session is someone else's.
+        self.reconnect = reconnect
+        self.lost = None
+        self.retry_at = 0.0
 
     def log(self, message):
         if self.verbose:
@@ -108,11 +167,11 @@ class Context:
     # Everything collected is written by one of these, capture_file() or a stream in
     # metrics.py, and each takes the passwords out first.
     def write(self, name, text):
-        with open(self.path(name), "w", encoding="utf-8") as f:
+        with open_private(self.path(name), encoding="utf-8") as f:
             f.write(redact.text(text))
 
     def append(self, name, text):
-        with open(self.path(name), "a", encoding="utf-8") as f:
+        with open_private(self.path(name), "a", encoding="utf-8") as f:
             f.write(redact.text(text))
 
     def record_error(self, what, error):
@@ -122,9 +181,33 @@ class Context:
 
     def query(self, sql):
         """Return (columns, rows) for one statement. Raises on SQL errors."""
-        result = self.session.run_sql(sql)
-        columns = [c.column_label for c in result.get_columns()]
-        return columns, [tuple(row) for row in result.fetch_all()]
+        if self.lost is not None:
+            self._connect_again()
+        try:
+            result = self.session.run_sql(sql)
+            columns = [c.column_label for c in result.get_columns()]
+            return columns, [tuple(row) for row in result.fetch_all()]
+        except DBError as error:
+            if error.code in LOST_CONNECTION and self.reconnect is not None:
+                self.lost = error
+            raise
+
+    def _connect_again(self):
+        """Replace a lost session, trying at most once a second: a server that restarts
+        refuses connections for a while. Raises the last error until it answers."""
+        if time.monotonic() < self.retry_at:
+            raise self.lost
+        self.retry_at = time.monotonic() + 1
+        try:
+            session = self.reconnect()
+        except DBError as error:
+            self.lost = error
+            raise
+        try:
+            self.session.close()
+        except Exception:
+            pass
+        self.session, self.lost = session, None
 
     def query_text(self, sql, mode="batch"):
         """Render a statement's result as the mariadb client would.
@@ -184,7 +267,7 @@ class Context:
             self.record_error(name, error)
             return
         text = redact.text(data.decode("utf-8", "surrogateescape"))
-        with open(self.path(name), "wb") as f:
+        with open_private(self.path(name), "wb") as f:
             f.write(text.encode("utf-8", "surrogateescape"))
 
 
@@ -218,7 +301,7 @@ def open_collection_session(shell, session=None):
     """The session to collect over, and whether this plugin opened it.
 
     A given session (the MCP server passes one opened for the call) is used as
-    it is: collection only reads, and never changes its schema or variables.
+    it is: collection only reads, and puts back the two time limits it sets.
     Otherwise this opens a private copy of the global session, so collection
     never changes the user's current schema or session state."""
     from mysqlsh import Error
@@ -239,19 +322,21 @@ def server_is_local(shell, session):
     """True when the server runs on the host the shell runs on.
 
     Operating-system data is read from the shell's host, so it only describes
-    the database server when the two are the same machine.
+    the database server when the two are the same machine. A port on localhost
+    does not prove that: it can be an SSH tunnel or a container's.
     """
     uri = shell.parse_uri(session.uri)
     if uri.get("socket"):
         return True
-    if uri.get("host", "localhost") in ("localhost", "127.0.0.1", "::1", ""):
-        return True
     try:
-        server = session.run_sql("SELECT @@hostname").fetch_one()[0]
+        server, datadir = session.run_sql("SELECT @@hostname, @@datadir").fetch_one()
     except Exception:
         return False
-    local = socket.gethostname()
-    return bool(server) and server.split(".")[0] == local.split(".")[0]
+    if server and server.split(".")[0] == socket.gethostname().split(".")[0]:
+        return True
+    # A laptop's name can change with its network after the server has started.
+    return (uri.get("host", "localhost") in ("localhost", "127.0.0.1", "::1", "")
+            and bool(datadir) and os.path.isdir(datadir))
 
 
 def resolve_host_info(shell, session, requested):
@@ -259,8 +344,9 @@ def resolve_host_info(shell, session, requested):
         return False
     if server_is_local(shell, session):
         return True
-    print("NOTE: the server is not on this host, so operating-system data is "
-          "skipped. Run the shell on the database server to include it.")
+    print("NOTE: the server does not seem to run on this host, so operating-system "
+          "data is skipped. Run the shell on the database server to include it, and "
+          "connect through the socket if it already does.")
     return False
 
 
@@ -288,7 +374,9 @@ def finalize(output_dir, package, cleanup):
     package_path = None
     if package:
         package_path = output_dir + ".tgz"
-        with tarfile.open(package_path, "w:gz") as tar:
+        # "x": beside the directory someone else could have put a link with this name.
+        with open_private(package_path, "xb") as f, \
+                tarfile.open(fileobj=f, mode="w:gz") as tar:
             tar.add(output_dir, arcname=os.path.basename(output_dir))
     if cleanup:
         shutil.rmtree(output_dir)

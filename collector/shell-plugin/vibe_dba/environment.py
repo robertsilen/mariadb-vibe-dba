@@ -1,12 +1,11 @@
 """One-off environment collection: hardware, OS, configuration, schema, accounts."""
 
-import collections
 import os
 import platform
 import re
 
 from vibe_dba import errorlog, redact, slowlog
-from vibe_dba.common import format_batch, quote_identifier
+from vibe_dba.common import format_batch, format_error, quote_identifier
 
 
 def collectors(ctx):
@@ -260,7 +259,8 @@ def collect_mariadb_snapshots(ctx):
         ("mariadb_innodb_status", "SHOW ENGINE INNODB STATUS", "vertical"),
         ("mariadb_plugins", "SHOW PLUGINS", "batch"),
         ("mariadb_engines", "SHOW ENGINES", "batch"),
-        ("mariadb_replica_status", "SHOW SLAVE STATUS", "vertical"),
+        # ALL: without it, a replica whose connections have names shows nothing.
+        ("mariadb_replica_status", "SHOW ALL SLAVES STATUS", "vertical"),
         ("mariadb_master_status", "SHOW MASTER STATUS", "vertical"),
         # The account the collection ran as, and what it may see: the report
         # needs both to tell "none exist" from "not visible to this account"
@@ -313,6 +313,14 @@ def schema_ddl(ctx):
         except Exception as error:
             out.append(f"-- ERROR reading {label}: {error}\n\n")
 
+    def names(label, sql):
+        # A database can be dropped while it is read: the others are still wanted.
+        try:
+            return ctx.query(sql)[1]
+        except Exception as error:
+            out.append(f"-- ERROR reading {label}: {error}\n\n")
+            return []
+
     _, schemas = ctx.query("SHOW DATABASES")
     for (schema,) in schemas:
         if schema in ("information_schema", "performance_schema", "sys"):
@@ -322,7 +330,8 @@ def schema_ddl(ctx):
         emit(f"database {schema}", f"SHOW CREATE DATABASE {q}")
         out.append(f"USE {q};\n\n")
 
-        _, tables = ctx.query(
+        tables = names(
+            f"the tables of {schema}",
             "SELECT table_name, table_type FROM information_schema.tables "
             f"WHERE table_schema = '{_sql_string(schema)}' "
             "ORDER BY table_type = 'VIEW', table_name")
@@ -335,7 +344,7 @@ def schema_ddl(ctx):
             else:
                 emit(f"table {schema}.{name}", f"SHOW CREATE TABLE {obj}")
 
-        _, triggers = ctx.query(f"SHOW TRIGGERS FROM {q}")
+        triggers = names(f"the triggers of {schema}", f"SHOW TRIGGERS FROM {q}")
         for row in triggers:
             emit(f"trigger {schema}.{row[0]}",
                  f"SHOW CREATE TRIGGER {q}.{quote_identifier(row[0])}", 2)
@@ -345,14 +354,16 @@ def schema_ddl(ctx):
                            "SHOW TRIGGERS needs the TRIGGER privilege\n")
                 out.append(create.rstrip(";\n") + ";\n\n")
 
-        _, routines = ctx.query(
+        routines = names(
+            f"the routines of {schema}",
             "SELECT routine_name, routine_type FROM information_schema.routines "
             f"WHERE routine_schema = '{_sql_string(schema)}' ORDER BY routine_type, routine_name")
         for name, kind in routines:
             emit(f"{kind.lower()} {schema}.{name}",
                  f"SHOW CREATE {kind} {q}.{quote_identifier(name)}", 2)
 
-        _, events = ctx.query(
+        events = names(
+            f"the events of {schema}",
             "SELECT event_name FROM information_schema.events "
             f"WHERE event_schema = '{_sql_string(schema)}' ORDER BY event_name")
         for (name,) in events:
@@ -401,8 +412,13 @@ def _events_from_mysql_event(ctx, schema):
 # ---------------------------------------------------------------------------
 
 
-def _decode_filename(name):
-    """Undo the server's file-name encoding of identifiers (@0020 for a space)."""
+def _decode_filename(ctx, name):
+    """Undo the server's file-name encoding of identifiers: @0020 for a space, and forms of
+    its own for other letters, such as @1ip for ö, which only the server can undo."""
+    if re.fullmatch(r"[\w$#@-]*@[\w$#@-]*", name, re.A):
+        decoded = ctx.scalar(f"SELECT CONVERT(_filename'{name}' USING utf8mb4)")
+        if decoded:
+            return decoded
     return re.sub(r"@([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), name)
 
 
@@ -438,7 +454,7 @@ def datadir_triggers(ctx):
         # Not schemas: lost+found on a dedicated filesystem is readable by root only.
         if not os.path.isdir(path) or entry == "lost+found" or entry.startswith(("#", ".")):
             continue
-        schema = _decode_filename(entry)
+        schema = _decode_filename(ctx, entry)
         for name in sorted(os.listdir(path)):
             if not name.endswith(".TRG"):
                 continue
@@ -582,29 +598,25 @@ def collect_config_files(ctx):
     if error_log:
         if not os.path.isabs(error_log):
             error_log = os.path.join(ctx.scalar("SELECT @@datadir"), error_log)
-        try:
-            with open(error_log, encoding="utf-8", errors="replace") as f:
-                tail = collections.deque(f, maxlen=1000)
-            ctx.write("error_log_tail", "".join(tail))
-        except OSError as error:
-            ctx.write("error_log_tail", f"\nERROR: {error}\n")
-        collect_error_log_summary(ctx, error_log)
+        collect_error_log(ctx, error_log)
     ctx.capture_command("tmpdir_lsof_deleted",
                         "pidof mysqld mariadbd | xargs -r lsof -p | grep deleted", shell=True)
 
 
-def collect_error_log_summary(ctx, path):
-    """Every kind of message in the error log, counted, with the server's starts
-    and crash recoveries. The tail alone can hold a single flood of one warning."""
+def collect_error_log(ctx, path):
+    """The log's last lines, and every kind of message in it, counted, with the server's
+    starts and crash recoveries: the tail alone can hold a single flood of one warning."""
     meta = {"source": path}
     try:
         lines, read, size = errorlog.read_tail(path)
+        ctx.write("error_log_tail", "".join(line + "\n" for line in lines[-1000:]))
         meta["bytes_read"], meta["file_size"] = str(read), str(size)
         minutes = {}
         # Before the summary, which takes quoted parts out itself: a statement quoted in a
         # message has quotes of its own, and its password would be left outside them.
         columns, rows, stats = errorlog.summarize(redact.lines(lines), minutes=minutes)
     except OSError as error:
+        ctx.write("error_log_tail", f"\nERROR: {error}\n")
         meta["error"] = str(error)
     else:
         meta.update(stats)
@@ -692,39 +704,52 @@ def collect_native_mariadb_summary(ctx):
         f"##### {title} #####\n{sql}\n{ctx.query_text(sql)}\n" for title, sql in queries))
 
 
-DUPLICATE_INDEXES_SQL = """
-SELECT
-  s1.table_schema,
-  s1.table_name,
-  s1.index_name AS duplicate_index,
-  s2.index_name AS covered_by_index,
-  GROUP_CONCAT(s1.column_name ORDER BY s1.seq_in_index) AS duplicate_columns,
-  IF(MIN(s1.non_unique) = 0, 'YES', 'NO') AS is_unique
-FROM information_schema.statistics s1
-JOIN information_schema.statistics s2
-  ON s1.table_schema = s2.table_schema
- AND s1.table_name = s2.table_name
- AND s1.seq_in_index = s2.seq_in_index
- AND s1.column_name = s2.column_name
- AND s1.index_name <> s2.index_name
- AND s1.index_type = s2.index_type
-WHERE s1.table_schema NOT IN ('mysql','information_schema','performance_schema','sys')
-GROUP BY s1.table_schema, s1.table_name, s1.index_name, s2.index_name
-HAVING COUNT(*) = (
-  SELECT COUNT(*)
-  FROM information_schema.statistics x
-  WHERE x.table_schema = s1.table_schema
-    AND x.table_name = s1.table_name
-    AND x.index_name = s1.index_name
-)
-ORDER BY s1.table_schema, s1.table_name, s1.index_name
-"""
+# Compared here and not in SQL: joining information_schema.statistics with itself has the
+# server open every table again for each index: 4 minutes for 3,000 tables.
+INDEXES_SQL = (
+    "SELECT table_schema, table_name, index_name, index_type, non_unique, column_name, "
+    "collation, sub_part FROM information_schema.statistics "
+    "WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys') "
+    "ORDER BY table_schema, table_name, index_name, seq_in_index")
+
+DUPLICATE_COLUMNS = ["table_schema", "table_name", "duplicate_index", "covered_by_index",
+                     "duplicate_columns", "is_unique"]
+
+
+def _covers(longer, shorter, kind):
+    """Whether an index on the columns `longer` serves every lookup one on `shorter` does.
+    Each column is (name, sort order, prefix length or None for all of it)."""
+    # Only a B-tree can be used by its first columns alone.
+    if len(longer) < len(shorter) or (kind != "BTREE" and len(longer) != len(shorter)):
+        return False
+    return all(
+        a[0] is not None and a[:2] == b[:2]
+        and (b[2] is None or (a[2] is not None and a[2] <= b[2]))
+        for a, b in zip(shorter, longer))
+
+
+def duplicate_indexes(rows):
+    """Rows for DUPLICATE_COLUMNS from the rows of INDEXES_SQL."""
+    tables = {}
+    for schema, table, index, kind, non_unique, column, order, prefix in rows:
+        entry = tables.setdefault((schema, table), {}).setdefault(
+            index, (kind, int(non_unique), []))
+        entry[2].append((column, order, None if prefix is None else int(prefix)))
+    return [
+        (schema, table, name, other, ",".join(c[0] for c in columns), "NO" if non_unique else "YES")
+        for (schema, table), indexes in tables.items()
+        for name, (kind, non_unique, columns) in indexes.items()
+        for other, (other_kind, _, other_columns) in indexes.items()
+        if name != other and kind == other_kind and _covers(other_columns, columns, kind)]
 
 
 def collect_native_duplicate_indexes(ctx):
+    try:
+        text = format_batch(DUPLICATE_COLUMNS, duplicate_indexes(ctx.query(INDEXES_SQL)[1]))
+    except Exception as error:
+        text = format_error(error)
     ctx.write("native-duplicate-indexes",
-              "----- duplicate or left-prefix covered indexes -----\n"
-              + ctx.query_text(DUPLICATE_INDEXES_SQL))
+              "----- duplicate or left-prefix covered indexes -----\n" + text)
 
 
 def collect_native_grants(ctx):
@@ -822,7 +847,9 @@ ANALYSIS_QUERIES = (
     # Security. mysql.user is a view over global_priv on MariaDB 10.4+.
     ("security_accounts", "SELECT user, host, plugin, password_expired, is_role FROM mysql.user ORDER BY user, host"),
     ("security_admin_grants", "SELECT user, host, CONCAT_WS(',', IF(Super_priv='Y','SUPER',NULL), IF(File_priv='Y','FILE',NULL), IF(Process_priv='Y','PROCESS',NULL), IF(Shutdown_priv='Y','SHUTDOWN',NULL), IF(Reload_priv='Y','RELOAD',NULL), IF(Create_user_priv='Y','CREATE USER',NULL), IF(Grant_priv='Y','GRANT OPTION',NULL)) AS admin_privileges FROM mysql.user WHERE user<>'root' AND is_role='N' AND (Super_priv='Y' OR File_priv='Y' OR Process_priv='Y' OR Shutdown_priv='Y' OR Reload_priv='Y' OR Create_user_priv='Y' OR Grant_priv='Y')"),
-    ("security_shared_passwords", "SELECT GROUP_CONCAT(CONCAT(user,'@',host)) AS accounts, COUNT(*) AS sharing FROM mysql.user WHERE authentication_string NOT IN ('','invalid') AND is_role='N' GROUP BY authentication_string HAVING COUNT(*) > 1"),
+    # Only for plugins that keep a hash there: for PAM it is the name of a service, the same
+    # for every account.
+    ("security_shared_passwords", "SELECT GROUP_CONCAT(CONCAT(user,'@',host)) AS accounts, COUNT(*) AS sharing FROM mysql.user WHERE authentication_string NOT IN ('','invalid') AND plugin IN ('','mysql_native_password','mysql_old_password','ed25519') AND is_role='N' GROUP BY authentication_string HAVING COUNT(*) > 1"),
     # Accounts that log in with no password at all. Read from global_priv (10.4+)
     # because only it says whether an account is locked, as mariadb.sys is.
     # JSON_VALUE gives 1 for a JSON true.

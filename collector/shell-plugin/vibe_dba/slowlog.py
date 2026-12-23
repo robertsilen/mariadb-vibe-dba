@@ -60,7 +60,9 @@ def parse(lines):
 
     for line in lines:
         if line.startswith("# "):
-            if line.startswith(("# Time: ", "# User@Host: ")) and sql:
+            # An "administrator command", such as Quit, has these lines and no statement.
+            if line.startswith(("# Time: ", "# User@Host: ")) and (
+                    sql or "user_host" in (entry or {})):
                 done = finish()
                 if done:
                     yield done
