@@ -228,4 +228,5 @@ container, collects under a small load as the account in the main README and as 
 see a single database, and checks the files and the reports, with passwords planted to see
 that none come out. It also kills the collector's connection and has the server stop its
 queries. GitHub runs both at every push, the second on every maintained long-term
-version, 10.6 and the newest rolling release.
+version, 10.6 and the newest rolling release. `tests/server/overhead.py` measures what
+collecting costs the server; run it by hand, on a machine with nothing else to do.

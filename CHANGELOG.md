@@ -27,6 +27,7 @@ In the repository, not yet in the released plugin. From a code review of the col
 - The error log's last lines are read from its end; the whole file was read before.
 - `cleanup` together with `package=false` is refused: it deleted the collection. The `name`
   option can no longer point outside the output directory.
+- The README says what collecting costs the server, measured with and without it.
 - Tests on real servers: `collector/tests/server/run.py` starts a MariaDB version in a
   container, collects under load and checks the files and the report. GitHub runs it at every
   push on 10.6, 10.11, 11.4, 11.8, 12.3 and 13.1.

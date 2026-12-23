@@ -240,6 +240,22 @@ processlist and InnoDB status grow with the number of connections, and the schem
 definitions with the number of tables. It has not yet been measured on a large, busy
 server.
 
+What collecting costs the server, measured on MariaDB 12.3 in a container with 4 cores that
+eight clients kept fully busy:
+
+| | small server, 10 connections | 3,000 tables, 311 connections |
+|---|---|---|
+| Metrics, a 60-second window: CPU time in the server | 0.10 s | 0.17 s |
+| The same: CPU time in the shell, `vmstat`, `mpstat` and `iostat` | 1.3 s | 1.4 s |
+| Change in the load's statements per second | −0.7 % (± 1.1) | +1.6 % (± 1.2) |
+| Environment, once: CPU time in the server | 0.2 s | 8 s |
+| The same: how long it took | 2 s | 24 s |
+
+So a metrics window used about 2.5 % of one core, and its effect on the load was too small to
+tell from chance. The environment collection grows with the number of tables: with many
+thousands of them, run it at a quiet time. `collector/tests/server/overhead.py` repeats the
+measurement.
+
 **3. Bring it back and report.** Only the user who collected can read the files:
 
 ```sh
