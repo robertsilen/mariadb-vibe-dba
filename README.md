@@ -1,6 +1,8 @@
 # Vibe DBA
 
-*Last updated: 2026-12-21*
+[![Tests](https://github.com/robertsilen/mariadb-vibe-dba/actions/workflows/tests.yml/badge.svg)](https://github.com/robertsilen/mariadb-vibe-dba/actions/workflows/tests.yml)
+
+*Last updated: 2026-12-23*
 
 **Audit a running MariaDB server.** Collect data from it, turn that into a report you
 can read, and have an AI agent add analysis on top.

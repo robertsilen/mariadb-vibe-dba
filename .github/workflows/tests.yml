@@ -1,0 +1,55 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # New MariaDB releases can break a query without any change here.
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -W error::SyntaxWarning -m unittest discover -s collector/tests
+      - name: The plugin package builds, and the manifest is the one it writes
+        run: |
+          python collector/scripts/build-plugin-package.py
+          git diff --exit-code mariadb-shell-plugins-manifest.json
+
+  server:
+    name: MariaDB ${{ matrix.mariadb }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The long-term releases, and the newest rolling one.
+        mariadb: ["10.6", "10.11", "11.4", "11.8", "12.3", "13.1"]
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 collector/tests/server/run.py ${{ matrix.mariadb }} --keep out
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: collection-${{ matrix.mariadb }}
+          path: out

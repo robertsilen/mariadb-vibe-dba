@@ -1,0 +1,14 @@
+[mysqld]
+character_set_server     = utf8mb4
+performance_schema       = ON
+slow_query_log           = ON
+slow_query_log_file      = /var/log/mysql/slow.log
+long_query_time          = 0.5
+log_error                = /var/log/mysql/error.log
+log_warnings             = 2
+server_id                = 1
+log_bin                  = /var/lib/mysql/mariadb-bin
+event_scheduler          = ON
+innodb_buffer_pool_size  = 128M
+innodb_log_file_size     = 48M
+max_connections          = 30

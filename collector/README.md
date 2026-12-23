@@ -200,3 +200,18 @@ For a one-off collector, add a `(name, enabled, function)` entry to `collectors(
 `ctx.write()`, `ctx.capture_file()` or a stream, which take passwords out; if the new data
 holds secrets in another form, add it to `vibe_dba/redact.py` with a line in
 `tests/test_redact.py`.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s collector/tests       # a second
+python3 collector/tests/server/run.py 12.3            # two minutes, needs Docker
+```
+
+The unit tests check the report script and the removal of passwords against collections made
+up for the purpose. They answer the collector's queries themselves, so they cannot show that
+a server refuses one. `tests/server/run.py` does: it starts the MariaDB version you name in a
+container, collects under a small load as the account in the main README and as one that may
+see a single database, and checks the files and the reports, with passwords planted to see
+that none come out. GitHub runs both at every push, the second on every maintained long-term
+version, 10.6 and the newest rolling release.
