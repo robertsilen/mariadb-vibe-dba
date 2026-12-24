@@ -2,7 +2,7 @@
 
 [![Tests](https://github.com/robertsilen/mariadb-vibe-dba/actions/workflows/tests.yml/badge.svg)](https://github.com/robertsilen/mariadb-vibe-dba/actions/workflows/tests.yml)
 
-*Last updated: 2026-12-23*
+*Last updated: 2026-12-24*
 
 **Audit a running MariaDB server.** Collect data from it, turn that into a report you
 can read, and have an AI agent add analysis on top.
@@ -285,9 +285,9 @@ section 1.
 
 ### Versions
 
-Tested on MariaDB 10.6, 10.11, 11.4, 11.8 and 12.3, in the official Docker images: a full
-hour of load on 11.8 and 12.3, a few minutes on the others. Not tested on a real replica,
-on Galera or on MySQL.
+Tested on MariaDB 10.6, 10.11, 11.4, 11.8, 12.3 and 13.1, in the official Docker images: a
+full hour of load on 11.8 and 12.3, a few minutes on the others. Not tested on a real
+replica, on Galera or on MySQL.
 
 10.5 can be collected from another machine only, without the operating-system files and the
 logs, because MariaDB Shell does not run in its image (it needs glibc 2.34). On older

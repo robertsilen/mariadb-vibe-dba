@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 — 2026-12-24
 
-In the repository, not yet in the released plugin. From a code review of the collector:
+From a code review of the collector:
 
 - Only the user who collects can read the files. They were readable by every user on the
   server, and in a shared `/tmp` someone else could have put a link where a file was to go.
@@ -31,8 +31,6 @@ In the repository, not yet in the released plugin. From a code review of the col
 - Tests on real servers: `collector/tests/server/run.py` starts a MariaDB version in a
   container, collects under load and checks the files and the report. GitHub runs it at every
   push on 10.6, 10.11, 11.4, 11.8, 12.3 and 13.1.
-
-## 1.2.0 — 2026-12-22
 
 Passwords stay on the server. A collection held the password hash of every account:
 
